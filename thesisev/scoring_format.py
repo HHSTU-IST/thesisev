@@ -16,6 +16,7 @@ from thesisev.rubric_utils import (
     ScoreCriterion,
     build_criterion,
     coerce_finite_number,
+    deduplicate_preserving_order,
     parse_string_list,
 )
 from thesisev.scoring_content import count_terms
@@ -30,19 +31,6 @@ MAX_FORMAT_DEDUCTION_RATIO = get_float("scoring_format", "max_format_deduction_r
 #: misconfigured weight cannot dominate the whole format criterion.
 #: Tunable via ``[scoring_format] max_rule_penalty``.
 MAX_RULE_PENALTY = get_float("scoring_format", "max_rule_penalty")
-
-
-def deduplicate_preserving_order(values: list[str]) -> list[str]:
-    """Return a list with duplicates removed while keeping first-seen order."""
-
-    seen: set[str] = set()
-    deduplicated: list[str] = []
-    for value in values:
-        if value in seen:
-            continue
-        seen.add(value)
-        deduplicated.append(value)
-    return deduplicated
 
 
 def extract_format_rules(format_spec: dict[str, Any]) -> list[dict[str, Any]]:
@@ -629,16 +617,24 @@ def resolve_paragraph_run_value(paragraph: dict[str, Any], remainder: str) -> An
     return run.get(remainder)
 
 
+def _first_snapshot_item(snapshot: dict[str, Any], key: str) -> Any:
+    """Return the first mapping entry of a snapshot list, or ``None``."""
+
+    items = snapshot.get(key, [])
+    if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+        return None
+    return items[0]
+
+
 def resolve_from_first_paragraph(snapshot: dict[str, Any], remainder: str) -> Any:
     """Resolve a paragraph property from the first stored paragraph."""
 
-    paragraphs = snapshot.get("paragraphs", [])
-    if not isinstance(paragraphs, list) or not paragraphs:
-        return None
-    paragraph = paragraphs[0]
-    if not isinstance(paragraph, dict):
-        return None
-    return resolve_paragraph_format_value(paragraph, remainder)
+    paragraph = _first_snapshot_item(snapshot, "paragraphs")
+    return (
+        None
+        if paragraph is None
+        else resolve_paragraph_format_value(paragraph, remainder)
+    )
 
 
 def default_zero_length(value: Any) -> Any:
@@ -650,13 +646,10 @@ def default_zero_length(value: Any) -> Any:
 def resolve_from_first_run(snapshot: dict[str, Any], remainder: str) -> Any:
     """Resolve a run property from the first stored run."""
 
-    paragraphs = snapshot.get("paragraphs", [])
-    if not isinstance(paragraphs, list) or not paragraphs:
-        return None
-    first_paragraph = paragraphs[0]
-    if not isinstance(first_paragraph, dict):
-        return None
-    return resolve_paragraph_run_value(first_paragraph, remainder)
+    paragraph = _first_snapshot_item(snapshot, "paragraphs")
+    return (
+        None if paragraph is None else resolve_paragraph_run_value(paragraph, remainder)
+    )
 
 
 def lookup_docx_snapshot_value(snapshot: dict[str, Any], path: str) -> Any:
@@ -687,25 +680,15 @@ def lookup_docx_snapshot_value(snapshot: dict[str, Any], path: str) -> Any:
 def resolve_from_first_table(snapshot: dict[str, Any], remainder: str) -> Any:
     """Resolve a table property from the first table snapshot."""
 
-    tables = snapshot.get("tables", [])
-    if not isinstance(tables, list) or not tables:
-        return None
-    table = tables[0]
-    if not isinstance(table, dict):
-        return None
-    if remainder == "alignment":
-        return table.get("alignment")
-    return table.get(remainder)
+    table = _first_snapshot_item(snapshot, "tables")
+    return None if table is None else table.get(remainder)
 
 
 def resolve_from_first_section(snapshot: dict[str, Any], remainder: str) -> Any:
     """Resolve a section property from the first section snapshot."""
 
-    sections = snapshot.get("sections", [])
-    if not isinstance(sections, list) or not sections:
-        return None
-    section = sections[0]
-    if not isinstance(section, dict):
+    section = _first_snapshot_item(snapshot, "sections")
+    if section is None:
         return None
     mapping = {
         "top_margin": "top_margin_pt",
@@ -748,24 +731,30 @@ def compare_docx_expected_value(path: str, actual: Any, expected: Any) -> bool:
     return str(actual).strip() == str(expected).strip()
 
 
-def compare_numeric_value(actual: Any, expected: Any, *, tolerance: float) -> bool:
-    """Compare numeric values with tolerance."""
+def _compare_parsed(
+    actual: Any,
+    expected: Any,
+    parser: Callable[[Any], float | None],
+    tolerance: float,
+) -> bool:
+    """Compare two values through a parser with an absolute tolerance."""
 
-    actual_value = parse_flexible_numeric_value(actual)
-    expected_value = parse_flexible_numeric_value(expected)
+    actual_value, expected_value = parser(actual), parser(expected)
     if actual_value is None or expected_value is None:
         return False
     return abs(actual_value - expected_value) <= tolerance
 
 
+def compare_numeric_value(actual: Any, expected: Any, *, tolerance: float) -> bool:
+    """Compare numeric values with tolerance."""
+
+    return _compare_parsed(actual, expected, parse_flexible_numeric_value, tolerance)
+
+
 def compare_length_value(actual: Any, expected: Any) -> bool:
     """Compare typographic lengths after normalization."""
 
-    actual_value = parse_length_to_points(actual)
-    expected_value = parse_length_to_points(expected)
-    if actual_value is None or expected_value is None:
-        return False
-    return abs(actual_value - expected_value) <= 0.5
+    return _compare_parsed(actual, expected, parse_length_to_points, 0.5)
 
 
 def parse_flexible_numeric_value(value: Any) -> float | None:

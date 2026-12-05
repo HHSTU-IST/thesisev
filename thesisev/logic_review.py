@@ -21,6 +21,7 @@ import re
 from collections import defaultdict
 
 from thesisev.models import Issue, Section, ThesisDocument
+from thesisev.rubric_utils import clip_text
 from thesisev.settings import get_int
 
 logger = logging.getLogger(__name__)
@@ -158,7 +159,7 @@ def _collect_metric_claims(sections: list[Section]) -> list[dict[str, str]]:
                             "metric": metric,
                             "value": f"{match.group(2)}{unit}",
                             "section_title": title,
-                            "anchor": _clip(sentence.text),
+                            "anchor": clip_text(sentence.text),
                         }
                     )
     return claims
@@ -198,7 +199,7 @@ def _build_conflict_issues(
             paragraph_index=-1,
             sentence_index=-1,
             matched_text=f"{core} {highest} / {lowest}",
-            excerpt=_clip(f"相关章节：{section_names}（{highest} vs {lowest}）"),
+            excerpt=clip_text(f"相关章节：{section_names}（{highest} vs {lowest}）"),
         )
     ]
 
@@ -246,12 +247,5 @@ def _build_logic_issue(
 
 
 def _section_excerpt(section: Section) -> str:
-    text = _clip(section.content)
+    text = clip_text(section.content)
     return text or section.title
-
-
-def _clip(text: str, *, limit: int = 80) -> str:
-    compact = re.sub(r"\s+", " ", str(text or "")).strip()
-    if len(compact) <= limit:
-        return compact
-    return f"{compact[:limit].rstrip()}..."

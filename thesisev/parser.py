@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 from dataclasses import dataclass
@@ -1006,25 +1007,24 @@ def collect_document_paragraphs(
 def build_paragraphs(text: str) -> list[Paragraph]:
     """Split text into non-empty paragraphs with sentence objects."""
 
-    paragraphs: list[Paragraph] = []
-    parts = split_paragraph_parts(text)
-    for index, (part, is_mermaid_code) in enumerate(parts, start=1):
-        paragraph_text = part.strip()
-        if not paragraph_text:
-            continue
-        sentence_objects = (
-            [] if is_mermaid_code else build_sentence_objects(paragraph_text)
+    return [
+        Paragraph(
+            index=index,
+            text=paragraph_text,
+            sentences=[
+                Sentence(index=sentence_index, text=sentence_text)
+                for sentence_index, sentence_text in enumerate(sentences, start=1)
+            ],
+            word_count=word_count,
+            is_mermaid_code=is_mermaid_code,
         )
-        paragraphs.append(
-            Paragraph(
-                index=index,
-                text=paragraph_text,
-                sentences=sentence_objects,
-                word_count=count_words(paragraph_text),
-                is_mermaid_code=is_mermaid_code,
-            )
-        )
-    return paragraphs
+        for index, (
+            paragraph_text,
+            is_mermaid_code,
+            word_count,
+            sentences,
+        ) in enumerate(_split_paragraph_structure(text), start=1)
+    ]
 
 
 def split_paragraph_parts(text: str) -> list[tuple[str, bool]]:
@@ -1049,16 +1049,33 @@ def split_plain_paragraphs(text: str) -> list[str]:
     return [part for part in re.split(r"\n\s*\n", text) if part.strip()]
 
 
-def build_sentence_objects(text: str) -> list[Sentence]:
-    """Split text into sentence objects."""
+@functools.cache
+def _split_paragraph_structure(
+    text: str,
+) -> tuple[tuple[str, bool, int, tuple[str, ...]], ...]:
+    """Immutable paragraph split: (text, is_mermaid, word_count, sentences)."""
 
-    sentence_parts = [
-        part.strip() for part in SENTENCE_SPLIT_PATTERN.split(text) if part.strip()
-    ]
-    return [
-        Sentence(index=index, text=part)
-        for index, part in enumerate(sentence_parts, start=1)
-    ]
+    result: list[tuple[str, bool, int, tuple[str, ...]]] = []
+    for part, is_mermaid in split_paragraph_parts(text):
+        paragraph_text = part.strip()
+        if not paragraph_text:
+            continue
+        sentences = () if is_mermaid else _split_sentence_texts(paragraph_text)
+        result.append(
+            (paragraph_text, is_mermaid, count_words(paragraph_text), sentences)
+        )
+    return tuple(result)
+
+
+@functools.cache
+def _split_sentence_texts(text: str) -> tuple[str, ...]:
+    """Split text into non-empty sentence strings (cached, immutable)."""
+
+    return tuple(
+        str(part).strip()
+        for part in SENTENCE_SPLIT_PATTERN.split(text)
+        if str(part).strip()
+    )
 
 
 def flatten_sentence_text(paragraphs: list[Paragraph]) -> list[str]:
@@ -1085,6 +1102,7 @@ def find_abstract(sections: list[Section], front_matter: str) -> str:
     return front_matter
 
 
+@functools.cache
 def count_words(text: str) -> int:
     """Count Chinese characters and Latin tokens as a rough word count."""
 

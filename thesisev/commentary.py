@@ -16,6 +16,7 @@ from thesisev.llm import (
     invoke_chat_model_with_retry,
 )
 from thesisev.models import Section, TechnologyStackItem
+from thesisev.rubric_utils import deduplicate_preserving_order
 from thesisev.terms import COMMENT_KEYWORD_NOISE_TERMS, GENERIC_TITLE_TERMS
 
 logger = logging.getLogger(__name__)
@@ -270,16 +271,3 @@ def reinforce_keyword_coverage(comment: str, missing_keywords: list[str]) -> str
         return comment
     addition = "、".join(missing_keywords[:2])
     return comment.replace("等内容展开", f"、{addition}等内容展开", 1)
-
-
-def deduplicate_preserving_order(values: list[str]) -> list[str]:
-    """Deduplicate a list while preserving order."""
-
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for value in values:
-        if value in seen:
-            continue
-        seen.add(value)
-        ordered.append(value)
-    return ordered

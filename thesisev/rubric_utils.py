@@ -123,6 +123,25 @@ def normalize_criterion_name(criterion: Any) -> str:
     return str(re.split(r"[：:]", text, maxsplit=1)[0]).strip()
 
 
+def deduplicate_preserving_order(values: list[str]) -> list[str]:
+    """Deduplicate strings while preserving first-seen order (shared helper)."""
+
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for value in values:
+        if value not in seen:
+            seen.add(value)
+            ordered.append(value)
+    return ordered
+
+
+def clip_text(text: str, *, limit: int = 80) -> str:
+    """Collapse whitespace and clip to ``limit`` with an ellipsis (shared)."""
+
+    compact = re.sub(r"\s+", " ", str(text or "")).strip()
+    return compact if len(compact) <= limit else f"{compact[:limit].rstrip()}..."
+
+
 def parse_string_list(value: Any) -> list[str]:
     """Normalize a JSON-ish value into a compact list of non-empty strings.
 

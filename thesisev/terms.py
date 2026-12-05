@@ -79,28 +79,11 @@ TECHNOLOGY_KEYWORDS: tuple[TechnologyKeyword, ...] = (
     },
 )
 
-TOPIC_NOISE_GENERIC_TERMS: frozenset[str] = frozenset(
-    {
-        "研究背景",
-        "结构安排",
-        "内容分布",
-        "模块划分",
-        "快速了解",
-        "系统需要",
-        "本章介绍",
-        "本章说明",
-        "往往需要",
-        "介绍研究背景",
-        "说明解析流程",
-        "docx",
-        "draw",
-        "draw.io",
-        "io",
-        "mermaid",
-    }
-)
-
-TOPIC_NOISE_GENERIC_FRAGMENTS: tuple[str, ...] = (
+#: Noise terms are one ordered table; the fragment tuple used by substring
+#: checks is derived from its first nine (Chinese) entries so the two views
+#: cannot drift apart. Keep this order stable -- membership consumers use a
+#: frozenset, fragment consumers iterate in order.
+_TOPIC_NOISE_TERMS: tuple[str, ...] = (
     "研究背景",
     "结构安排",
     "内容分布",
@@ -110,7 +93,16 @@ TOPIC_NOISE_GENERIC_FRAGMENTS: tuple[str, ...] = (
     "本章介绍",
     "本章说明",
     "往往需要",
+    "介绍研究背景",
+    "说明解析流程",
+    "docx",
+    "draw",
+    "draw.io",
+    "io",
+    "mermaid",
 )
+TOPIC_NOISE_GENERIC_TERMS: frozenset[str] = frozenset(_TOPIC_NOISE_TERMS)
+TOPIC_NOISE_GENERIC_FRAGMENTS: tuple[str, ...] = _TOPIC_NOISE_TERMS[:9]
 
 GENERIC_ANALYSIS_TERMS: frozenset[str] = frozenset(
     {
@@ -257,18 +249,7 @@ TITLE_SUFFIXES: tuple[str, ...] = (
 )
 
 SECTION_HEADING_TERMS: frozenset[str] = frozenset(
-    {
-        "摘要",
-        "绪论",
-        "第一章",
-        "第二章",
-        "第三章",
-        "第四章",
-        "第五章",
-        "第六章",
-        "第七章",
-        "第八章",
-    }
+    {"摘要", "绪论", *(f"第{n}章" for n in "一二三四五六七八")}
 )
 
 GENERIC_TITLE_TERMS: frozenset[str] = frozenset(
@@ -287,6 +268,4 @@ GENERIC_TITLE_TERMS: frozenset[str] = frozenset(
     }
 )
 
-COMMENT_KEYWORD_NOISE_TERMS: frozenset[str] = frozenset(
-    {"docx", "draw", "draw.io", "io", "mermaid"}
-)
+COMMENT_KEYWORD_NOISE_TERMS: frozenset[str] = frozenset(_TOPIC_NOISE_TERMS[-5:])

@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -25,6 +24,7 @@ from thesisev.llm import (
     invoke_chat_model_with_retry,
 )
 from thesisev.models import Issue, ThesisDocument
+from thesisev.rubric_utils import clip_text
 from thesisev.settings import get_int
 
 logger = logging.getLogger(__name__)
@@ -103,14 +103,14 @@ def build_deep_review_prompt(document: ThesisDocument) -> str:
             "identifier": section.identifier,
             "title": section.title,
             "word_count": section.word_count,
-            "excerpt": _clip(section.content, limit=SECTION_EXCERPT_LIMIT),
+            "excerpt": clip_text(section.content, limit=SECTION_EXCERPT_LIMIT),
         }
         for section in sections[:MAX_SECTIONS_IN_PROMPT]
     ]
     payload = {
         "title": document.title,
         "total_word_count": document.total_word_count,
-        "abstract": _clip(document.abstract, limit=800),
+        "abstract": clip_text(document.abstract, limit=800),
         "sections": section_summary,
     }
     return (
@@ -198,7 +198,9 @@ def to_deep_review_issue(*, document: ThesisDocument, finding: dict[str, Any]) -
         paragraph_index=-1,
         sentence_index=-1,
         matched_text=finding.get("section", ""),
-        excerpt=_clip(section.content if section else finding["message"], limit=120),
+        excerpt=clip_text(
+            section.content if section else finding["message"], limit=120
+        ),
     )
 
 
@@ -216,10 +218,3 @@ def _locate_section(document: ThesisDocument, label: str) -> Any | None:
         if section.identifier and label.startswith(section.identifier):
             return section
     return None
-
-
-def _clip(text: str, *, limit: int) -> str:
-    compact = re.sub(r"\s+", " ", str(text or "")).strip()
-    if len(compact) <= limit:
-        return compact
-    return f"{compact[:limit].rstrip()}..."

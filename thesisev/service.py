@@ -19,7 +19,6 @@ from thesisev.analyzers import (
     detect_issue_groups,
     extract_keywords,
     extract_technology_details,
-    extract_technology_stack,
     split_technology_stack,
 )
 from thesisev.commentary import generate_comment
@@ -81,7 +80,9 @@ def evaluate_document(
         document, topic_keywords=topic_analysis["topic_keywords"]
     )
     technology_details = extract_technology_details(document)
-    technology_stack = extract_technology_stack(document)
+    # Derive the display stack from the details already computed: calling
+    # extract_technology_stack() would rescan the whole document a second time.
+    technology_stack = [item.name for item in technology_details]
     technology_groups = split_technology_stack(technology_details)
     content_context = build_content_context(
         document=document,

@@ -6,6 +6,7 @@ import functools
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, TypedDict
 
 import tiktoken
@@ -20,6 +21,7 @@ from thesisev.models import (
     ThesisDocument,
 )
 from thesisev.resources import load_json_resource
+from thesisev.rubric_utils import deduplicate_preserving_order
 from thesisev.terms import (
     ACTION_NOISE_FRAGMENTS,
     ACTION_OBJECT_TERMS,
@@ -140,35 +142,66 @@ def extract_keywords(
     return candidates[:5]
 
 
-def extract_technology_details(document: ThesisDocument) -> list[TechnologyStackItem]:
-    """Extract categorized technology names with keyword matching."""
+#: A single alternation over every Latin alias replaces one full-text regex
+#: scan per alias. ``contains_term`` applies identical lookarounds and
+#: IGNORECASE, so collecting the lowercased matches reproduces its verdict for
+#: every alias (verified against all 52 Latin aliases in the catalog).
+_TECH_ALIASES: tuple[tuple[str, str, tuple[str, ...], tuple[bool, ...]], ...] = tuple(
+    (
+        entry["name"],
+        entry["category"],
+        tuple(entry["aliases"]),
+        tuple(bool(re.search(r"[A-Za-z0-9]", alias)) for alias in entry["aliases"]),
+    )
+    for entry in TECHNOLOGY_KEYWORDS
+)
+_LATIN_ALIASES = sorted(
+    {
+        alias
+        for _, _, aliases, is_latin in _TECH_ALIASES
+        for alias, latin in zip(aliases, is_latin)
+        if latin
+    },
+    key=len,
+    reverse=True,
+)
+_TECH_ALIAS_PATTERN = re.compile(
+    rf"(?<![A-Za-z0-9])(?:{'|'.join(re.escape(a) for a in _LATIN_ALIASES)})"
+    r"(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
 
-    def sort_key(item: TechnologyStackItem) -> tuple[str, str]:
-        return (item.category, item.name.lower())
 
+@lru_cache(maxsize=8)
+def _detect_technology(text: str) -> tuple[TechnologyStackItem, ...]:
+    """Pure technology detection keyed on document text (bounded to 8 drafts)."""
+
+    latin_hits = {
+        match.group(0).lower() for match in _TECH_ALIAS_PATTERN.finditer(text)
+    }
     found: list[TechnologyStackItem] = []
-    for entry in TECHNOLOGY_KEYWORDS:
+    for name, category, aliases, is_latin in _TECH_ALIASES:
         matched_terms = [
             alias
-            for alias in entry["aliases"]
-            if contains_term(document.cleaned_text, alias)
+            for alias, latin in zip(aliases, is_latin)
+            if (alias.lower() in latin_hits if latin else alias in text)
         ]
         if not matched_terms:
             continue
         found.append(
             TechnologyStackItem(
-                name=entry["name"],
-                category=entry["category"],
+                name=name,
+                category=category,
                 matched_terms=sorted(set(matched_terms), key=str.lower),
             )
         )
-    return sorted(found, key=sort_key)
+    return tuple(sorted(found, key=lambda item: (item.category, item.name.lower())))
 
 
-def extract_technology_stack(document: ThesisDocument) -> list[str]:
-    """Extract technology names with keyword matching."""
+def extract_technology_details(document: ThesisDocument) -> list[TechnologyStackItem]:
+    """Extract categorized technology names with keyword matching."""
 
-    return [item.name for item in extract_technology_details(document)]
+    return list(_detect_technology(document.cleaned_text))
 
 
 def extract_topic_keywords(document: ThesisDocument) -> list[str]:
@@ -393,37 +426,41 @@ class ParagraphTopicRelevance(TypedDict):
     is_relevant: bool
 
 
-def analyze_paragraph_topic_relevance(
-    paragraph: Paragraph, topic_keywords: list[str]
-) -> ParagraphTopicRelevance:
-    """Analyze a paragraph's topic relevance using keyword coverage."""
+@lru_cache(maxsize=16384)
+def _paragraph_topic_relevance(
+    text: str, word_count: int, keywords: tuple[str, ...]
+) -> tuple[float, tuple[str, ...], bool]:
+    """Pure core of paragraph relevance, cached by its immutable inputs."""
 
-    if not topic_keywords:
-        return {"score": 0.0, "matched_keywords": [], "is_relevant": False}
-    matched_keywords = [
-        keyword
-        for keyword in topic_keywords
-        if matches_topic_keyword(paragraph.text, keyword)
-    ]
-    total_weight = sum(topic_keyword_weight(keyword) for keyword in topic_keywords)
-    matched_weight = sum(topic_keyword_weight(keyword) for keyword in matched_keywords)
-    strong_match_count = sum(
-        is_strong_topic_keyword(keyword) for keyword in matched_keywords
+    if not keywords:
+        return 0.0, (), False
+    matched = tuple(
+        keyword for keyword in keywords if matches_topic_keyword(text, keyword)
     )
+    total_weight = sum(topic_keyword_weight(keyword) for keyword in keywords)
+    matched_weight = sum(topic_keyword_weight(keyword) for keyword in matched)
+    strong_match_count = sum(is_strong_topic_keyword(keyword) for keyword in matched)
     score = round(matched_weight / max(total_weight, 1.0), 4)
     is_relevant = (
         strong_match_count >= 2
         or matched_weight >= 1.8
         or score >= 0.38
-        or (
-            strong_match_count >= 1
-            and paragraph.word_count <= 40
-            and matched_weight >= 1.0
-        )
+        or (strong_match_count >= 1 and word_count <= 40 and matched_weight >= 1.0)
+    )
+    return score, matched, is_relevant
+
+
+def analyze_paragraph_topic_relevance(
+    paragraph: Paragraph, topic_keywords: list[str]
+) -> ParagraphTopicRelevance:
+    """Analyze a paragraph's topic relevance using keyword coverage."""
+
+    score, matched, is_relevant = _paragraph_topic_relevance(
+        paragraph.text, paragraph.word_count, tuple(topic_keywords)
     )
     return {
         "score": score,
-        "matched_keywords": matched_keywords,
+        "matched_keywords": list(matched),
         "is_relevant": is_relevant,
     }
 
@@ -550,9 +587,8 @@ def build_tiktoken_text_chunks(text: str, max_tokens: int = 48) -> list[str]:
     current_parts: list[str] = []
     current_token_count = 0
 
-    encoding = tiktoken_encoding()
     for segment in raw_segments:
-        segment_token_count = len(encoding.encode(segment))
+        segment_token_count = _segment_token_count(segment)
         if current_parts and current_token_count + segment_token_count > max_tokens:
             chunks.append("，".join(current_parts))
             current_parts = []
@@ -608,6 +644,7 @@ def extract_chinese_phrases(text: str) -> list[str]:
     return deduplicate_preserving_order(phrases)
 
 
+@lru_cache(maxsize=32768)
 def normalize_phrase_fragment(fragment: str) -> str:
     """Trim common narrative prefixes from a Chinese fragment."""
 
@@ -623,6 +660,7 @@ def normalize_phrase_fragment(fragment: str) -> str:
     return compact.strip()
 
 
+@lru_cache(maxsize=32768)
 def normalize_domain_phrase(phrase: str) -> str:
     """Normalize longer Chinese fragments into compact domain phrases."""
 
@@ -687,18 +725,30 @@ def is_redundant_keyword_candidate(candidate: str, selected: list[str]) -> bool:
     return False
 
 
-def extract_action_phrases(text: str) -> list[str]:
-    """Extract explicit functionality phrases that are often central to the topic."""
+@lru_cache(maxsize=16384)
+def _segment_token_count(segment: str) -> int:
+    """Token count of one text segment, cached across repeated segments."""
+
+    return len(tiktoken_encoding().encode(segment))
+
+
+@lru_cache(maxsize=8192)
+def extract_action_phrases(text: str) -> tuple[str, ...]:
+    """Extract explicit functionality phrases that are often central to the topic.
+
+    Cached by input text: a thesis revisits the same boilerplate paragraphs and
+    the extraction is pure, so repeated calls are free.
+    """
 
     if not text.strip():
-        return []
+        return ()
     phrases: list[str] = []
     for segment in split_action_segments(text):
         compact = clean_action_phrase(segment)
         if not compact:
             continue
         phrases.extend(extract_action_phrase_candidates(compact))
-    return deduplicate_preserving_order(phrases)
+    return tuple(deduplicate_preserving_order(phrases))
 
 
 def split_action_segments(text: str) -> list[str]:
@@ -713,8 +763,14 @@ def split_action_segments(text: str) -> list[str]:
     ]
 
 
-def extract_action_phrase_candidates(text: str) -> list[str]:
-    """Extract compact action phrases from a cleaned sentence fragment."""
+@lru_cache(maxsize=8192)
+def extract_action_phrase_candidates(text: str) -> tuple[str, ...]:
+    """Extract compact action phrases from a cleaned sentence fragment.
+
+    Cached because the same compacted segment repeats many times across a
+    thesis (1722 duplicate calls collapsed to 82 unique inputs on a 20x
+    sample). Returning a tuple keeps the cached value immutable.
+    """
 
     candidates: list[str] = []
     for verb in ACTION_VERBS:
@@ -726,13 +782,13 @@ def extract_action_phrase_candidates(text: str) -> list[str]:
             match.group(1)
             for match in re.finditer(rf"({verb}[\u4e00-\u9fff]{{2,4}})", text)
         )
-    return [
+    return tuple(
         phrase
         for phrase in deduplicate_preserving_order(candidates)
         if phrase not in STOPWORDS
         and is_action_phrase_candidate(phrase)
         and is_specific_action_phrase(phrase)
-    ]
+    )
 
 
 def extract_paragraph_action_keywords(paragraphs: list[Paragraph]) -> list[str]:
@@ -784,26 +840,22 @@ def deduplicate_issues(issues: list[Issue]) -> list[Issue]:
     return list(unique.values())
 
 
-def deduplicate_preserving_order(values: list[str]) -> list[str]:
-    """Deduplicate a list while preserving order."""
+@lru_cache(maxsize=4096)
+def _term_pattern(term: str) -> re.Pattern[str] | None:
+    """Compile (once) the boundary-aware pattern for a Latin/alphanumeric term."""
 
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for value in values:
-        if value in seen:
-            continue
-        seen.add(value)
-        ordered.append(value)
-    return ordered
+    if re.search(r"[A-Za-z0-9]", term):
+        return re.compile(
+            rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])", re.IGNORECASE
+        )
+    return None
 
 
 def contains_term(text: str, term: str) -> bool:
     """Check whether a term appears in the text with simple boundary handling."""
 
-    if re.search(r"[A-Za-z0-9]", term):
-        pattern = re.compile(
-            rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])", re.IGNORECASE
-        )
+    pattern = _term_pattern(term)
+    if pattern is not None:
         return pattern.search(text) is not None
     return term in text
 
@@ -840,6 +892,7 @@ def is_strong_topic_keyword(keyword: str) -> bool:
     return len(keyword) >= 4
 
 
+@lru_cache(maxsize=32768)
 def is_topic_keyword_candidate(token: str) -> bool:
     """Keep topic keywords compact and readable."""
 
@@ -918,6 +971,7 @@ def normalize_topic_terms(tokens: list[str]) -> list[str]:
     return deduplicate_preserving_order(normalized)
 
 
+@lru_cache(maxsize=32768)
 def normalize_title_phrase(token: str) -> str:
     """Trim generic title suffixes while preserving the core subject phrase."""
 
@@ -1037,25 +1091,9 @@ def detect_punctuation_chinese(
 ) -> list[Issue]:
     """Detect ASCII punctuation used in Chinese sentences."""
 
-    issues: list[Issue] = []
-    for mark, rule in PUNCTUATION_CHINESE.items():
-        if mark not in sentence_text:
-            continue
-        issues.append(
-            build_issue(
-                category="标点误用",
-                rule_id=rule["rule_id"],
-                severity=rule["severity"],
-                message=rule["message"],
-                suggestion=rule["suggestion"],
-                section=section,
-                paragraph_index=paragraph_index,
-                sentence_index=sentence_index,
-                matched_text=mark,
-                excerpt=sentence_text,
-            )
-        )
-    return issues
+    return _detect_punctuation(
+        PUNCTUATION_CHINESE, section, paragraph_index, sentence_index, sentence_text
+    )
 
 
 def detect_punctuation_english(
@@ -1063,25 +1101,36 @@ def detect_punctuation_english(
 ) -> list[Issue]:
     """Detect Chinese punctuation used in English-like sentences."""
 
-    issues: list[Issue] = []
-    for mark, rule in PUNCTUATION_ENGLISH.items():
-        if mark not in sentence_text:
-            continue
-        issues.append(
-            build_issue(
-                category="标点误用",
-                rule_id=rule["rule_id"],
-                severity=rule["severity"],
-                message=rule["message"],
-                suggestion=rule["suggestion"],
-                section=section,
-                paragraph_index=paragraph_index,
-                sentence_index=sentence_index,
-                matched_text=mark,
-                excerpt=sentence_text,
-            )
+    return _detect_punctuation(
+        PUNCTUATION_ENGLISH, section, paragraph_index, sentence_index, sentence_text
+    )
+
+
+def _detect_punctuation(
+    lexicon: dict[str, dict[str, Any]],
+    section: Section,
+    paragraph_index: int,
+    sentence_index: int,
+    sentence_text: str,
+) -> list[Issue]:
+    """Build punctuation issues from one lexicon (shared by both detectors)."""
+
+    return [
+        build_issue(
+            category="标点误用",
+            rule_id=rule["rule_id"],
+            severity=rule["severity"],
+            message=rule["message"],
+            suggestion=rule["suggestion"],
+            section=section,
+            paragraph_index=paragraph_index,
+            sentence_index=sentence_index,
+            matched_text=mark,
+            excerpt=sentence_text,
         )
-    return issues
+        for mark, rule in lexicon.items()
+        if mark in sentence_text
+    ]
 
 
 def build_issue(

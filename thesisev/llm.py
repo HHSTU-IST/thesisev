@@ -564,28 +564,28 @@ def create_openai_compatible_chat_model(
     return ChatOpenAI(**kwargs)
 
 
-def create_deepseek_chat_model(config: ModelConfig) -> ChatOpenAI:
-    """Create a DeepSeek chat model through the OpenAI-compatible client."""
+def _create_named_compatible_model(config: ModelConfig, provider: str) -> ChatOpenAI:
+    """Build a chat model for one registered OpenAI-compatible provider."""
 
-    base_url, builder, placeholder = _compatible_spec("deepseek")
+    base_url, builder, placeholder = _compatible_spec(provider)
     return create_openai_compatible_chat_model(
         config,
         default_base_url=base_url,
         extra_body=builder(config.output_tokens),
         placeholder_api_key=placeholder,
     )
+
+
+def create_deepseek_chat_model(config: ModelConfig) -> ChatOpenAI:
+    """Create a DeepSeek chat model through the OpenAI-compatible client."""
+
+    return _create_named_compatible_model(config, "deepseek")
 
 
 def create_ollama_chat_model(config: ModelConfig) -> ChatOpenAI:
     """Create a chat model backed by the local Ollama server."""
 
-    base_url, builder, placeholder = _compatible_spec("ollama")
-    return create_openai_compatible_chat_model(
-        config,
-        default_base_url=base_url,
-        extra_body=builder(config.output_tokens),
-        placeholder_api_key=placeholder,
-    )
+    return _create_named_compatible_model(config, "ollama")
 
 
 def probe_local_runtime(
