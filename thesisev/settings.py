@@ -17,7 +17,9 @@ malformed TOML is never fatal: every knob falls back to the built-in default
 mirrored in :data:`DEFAULTS`, with one warning so a typo cannot silently change
 behaviour *and* stay invisible.  A key present with the wrong type (a string
 where an integer is expected, or a ``bool`` masquerading as a number) falls back
-to that key's default with a warning in the same way.
+to that key's default with a warning in the same way.  A value outside the
+per-key bounds in :data:`RANGES` (including NaN/infinity for floats) is also
+rejected with a warning and the default.
 
 :data:`DEFAULTS` is the single source of truth for the fallback behaviour, and
 its numbers are kept identical to the literals they replaced so that extraction
@@ -27,6 +29,7 @@ is behaviour-preserving even when ``config/settings.toml`` is absent.
 from __future__ import annotations
 
 import logging
+import math
 import tomllib
 from typing import Any
 
@@ -85,6 +88,58 @@ DEFAULTS: dict[str, dict[str, int | float]] = {
         "min_sections_for_logic": 3,
         "min_claims_for_consistency": 4,
         "max_consistency_issues": 8,
+    },
+}
+
+
+#: Inclusive ``(minimum, maximum)`` bounds for every knob.  Type-correct but
+#: nonsensical values (zero workers, negative byte counts, ratios above one)
+#: would break the code that consumes them, so they are handled like type
+#: mismatches: warn once and fall back to the knob's built-in default.
+RANGES: dict[str, dict[str, tuple[int | float, int | float]]] = {
+    "api": {
+        "max_history_items": (0, 1_000_000),
+        "max_upload_bytes": (1, 2 * 1024**3),
+        "upload_read_chunk_bytes": (1, 64 * 1024**2),
+        "evaluate_max_workers": (1, 1024),
+        "max_jobs": (1, 100_000),
+        "job_timeout_seconds": (1, 30 * 24 * 3600),
+    },
+    "llm": {
+        "fallback_max_tokens": (1, 100_000),
+        "min_recommended_local_context": (1, 10_000_000),
+    },
+    "deep_review": {
+        "default_max_findings": (0, 10_000),
+        "section_excerpt_limit": (0, 1_000_000),
+        "max_sections_in_prompt": (1, 100_000),
+    },
+    "scoring": {
+        "max_context_sections": (0, 100_000),
+        "section_excerpt_limit": (0, 1_000_000),
+        "abstract_excerpt_limit": (0, 1_000_000),
+    },
+    "scoring_format": {
+        "max_format_deduction_ratio": (0.0, 1.0),
+        "max_rule_penalty": (0.0, 1_000_000.0),
+        "docx_paragraph_compliance_ratio": (0.0, 1.0),
+    },
+    "parser": {
+        "max_archive_bytes": (1, 2 * 1024**3),
+        "max_member_count": (1, 1_000_000),
+        "max_total_uncompressed_bytes": (1, 2**40),
+        "max_member_bytes": (1, 2**40),
+        "max_compression_ratio": (1, 1_000_000),
+        "max_text_paragraphs": (0, 10_000_000),
+        "max_snapshot_paragraphs": (0, 10_000_000),
+        "max_snapshot_tables": (0, 10_000_000),
+        "max_snapshot_sections": (0, 10_000_000),
+        "max_runs_per_paragraph": (0, 10_000_000),
+    },
+    "logic_review": {
+        "min_sections_for_logic": (0, 1_000_000),
+        "min_claims_for_consistency": (0, 1_000_000),
+        "max_consistency_issues": (0, 1_000_000),
     },
 }
 
@@ -152,6 +207,23 @@ def _warn_bad_type(section: str, key: str, value: object, expected: str) -> None
     )
 
 
+def _warn_out_of_range(
+    section: str, key: str, value: object, bounds: tuple[int | float, int | float]
+) -> None:
+    logger.warning(
+        "settings knob %s.%s = %r is outside [%s, %s]; using default",
+        section,
+        key,
+        value,
+        bounds[0],
+        bounds[1],
+    )
+
+
+def _bounds_for(section: str, key: str) -> tuple[int | float, int | float] | None:
+    return RANGES.get(section, {}).get(key)
+
+
 def get_int(section: str, key: str) -> int:
     """Return an integer knob, falling back to the default on any mismatch."""
 
@@ -161,6 +233,10 @@ def get_int(section: str, key: str) -> int:
         return default
     if isinstance(value, bool) or not isinstance(value, int):
         _warn_bad_type(section, key, value, "an integer")
+        return default
+    bounds = _bounds_for(section, key)
+    if bounds is not None and not bounds[0] <= value <= bounds[1]:
+        _warn_out_of_range(section, key, value, bounds)
         return default
     return value
 
@@ -175,7 +251,14 @@ def get_float(section: str, key: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         _warn_bad_type(section, key, value, "a number")
         return default
-    return float(value)
+    number = float(value)
+    bounds = _bounds_for(section, key)
+    if bounds is not None and (
+        not math.isfinite(number) or not bounds[0] <= number <= bounds[1]
+    ):
+        _warn_out_of_range(section, key, value, bounds)
+        return default
+    return number
 
 
 reload()

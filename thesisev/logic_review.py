@@ -43,7 +43,7 @@ _METRIC_CLAIM = re.compile(
     r"(?:准确率|检出率|覆盖率|有效率|成功率|率|精度|时延|延迟|耗时|误差"
     r"|成本|功耗|内存|温度|带宽))"
     r"\s*(?:约为|约|为|是|达到|达|：|:|=)?\s*"
-    r"(\d{1,3}(?:\.\d+)?)\s*(%|％|ms|毫秒|MB|GB|s|秒)?"
+    r"(\d+(?:\.\d+)?)\s*(%|％|ms|毫秒|MB|GB|s|秒)?"
 )
 
 #: Detection thresholds for the deterministic logic checks.  Tunable from the

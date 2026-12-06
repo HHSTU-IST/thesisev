@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import copy
 import json
-from functools import cache
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from thesisev.paths import config_dir
 
+#: Bound the number of distinct config roots kept in memory.  Switching
+#: ``THESEISEV_HOME``/cwd repeatedly used to create an unbounded ``@cache``
+#: entry per full path.
+RESOURCE_CACHE_MAXSIZE = 16
 
-@cache
+
+@lru_cache(maxsize=RESOURCE_CACHE_MAXSIZE)
 def _load_json_at_path(resource_path: Path) -> Any:
     """Parse and cache a JSON file, keyed by the full path passed in.
 
@@ -39,3 +44,17 @@ def load_json_resource(filename: str) -> Any:
     """
 
     return copy.deepcopy(_load_json_at_path(config_dir() / filename))
+
+
+def clear_resource_caches() -> None:
+    """Drop cached JSON payloads and invalidate derived analyzer lexicons.
+
+    Call this after changing ``THESEISEV_HOME`` or editing a bundled config so
+    subsequent loads re-read from disk.  The analyzer import is local to avoid
+    a circular dependency (``analyzers`` imports this module at import time).
+    """
+
+    _load_json_at_path.cache_clear()
+    from thesisev import analyzers
+
+    analyzers.refresh_lexicons()

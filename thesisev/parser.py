@@ -20,19 +20,28 @@ from thesisev.settings import get_int
 logger = logging.getLogger(__name__)
 
 CHINESE_NUMERALS = "一二三四五六七八九十百千万零"
+#: Source suffixes accepted by :func:`read_source_text` (also used by the CLI
+#: to reject unsupported files with a friendly usage error).
+SUPPORTED_SOURCE_SUFFIXES = (".md", ".docx")
 SECTION_PATTERN = re.compile(
     r"^(?P<prefix>("
     r"第[" + CHINESE_NUMERALS + r"]+[章节部分]"
     r"|第[" + CHINESE_NUMERALS + r"]+节"
     r"|[0-9]+(?:\.[0-9]+){0,3}"
-    r"|[IVXLC]+(?:\.[IVXLC]+){0,3}"
+    # Roman numbering is uppercase only: with IGNORECASE an ordinary word such
+    # as "civil: 概述" used to be mistaken for a section heading.
+    r"|(?-i:[IVXLC]+(?:\.[IVXLC]+){0,3})(?![A-Za-z])"
     r"|[(（]?[0-9一二三四五六七八九十]+[)）]"
     r"))[\s、.\-:：]+(?P<title>.+)$",
     flags=re.IGNORECASE,
 )
 MARKDOWN_HEADING_PATTERN = re.compile(r"^\s*#+\s*(.+?)\s*$")
 SENTENCE_SPLIT_PATTERN = re.compile(r"(?<=[。！？!?；;])\s*")
-MERMAID_FENCE_PATTERN = re.compile(r"(?ms)^```[ \t]*mermaid[^\n]*\n.*?^```[ \t]*$")
+#: An unclosed ```mermaid fence consumes the rest of the document so its body
+#: is treated as code rather than as prose for punctuation/colloquial checks.
+MERMAID_FENCE_PATTERN = re.compile(
+    r"(?ms)^```[ \t]*mermaid[^\n]*(?:\n|\Z).*?(?:^```[ \t]*$|\Z)"
+)
 COVER_TITLE_PATTERNS = (
     re.compile(r"^\s*课题名称\s*[：:]\s*(?P<title>.+?)\s*$"),
     re.compile(r"^\s*(?:论文题目|题目)\s*[：:]\s*(?P<title>.+?)\s*$"),
@@ -50,6 +59,12 @@ MAX_DOCX_SNAPSHOT_PARAGRAPHS = get_int("parser", "max_snapshot_paragraphs")
 MAX_DOCX_SNAPSHOT_TABLES = get_int("parser", "max_snapshot_tables")
 MAX_DOCX_SNAPSHOT_SECTIONS = get_int("parser", "max_snapshot_sections")
 MAX_DOCX_RUNS_PER_PARAGRAPH = get_int("parser", "max_runs_per_paragraph")
+#: Structural recursion/style caps.  These are deliberately local literals:
+#: ``settings.DEFAULTS`` is intentionally left untouched, and every value must
+#: be available before any settings file is read.
+MAX_DOCX_STYLE_COUNT = 512
+MAX_STYLE_INHERITANCE_DEPTH = 32
+MAX_NESTED_TABLE_DEPTH = 32
 
 
 @dataclass(slots=True)
@@ -61,6 +76,17 @@ class HeadingMatch:
     title: str
     numbering: str
     heading: str
+
+
+@dataclass(slots=True)
+class _TruncatedDocxParagraph:
+    """Placeholder emitted when table nesting exceeds the safety cap.
+
+    It exposes the small subset of the python-docx paragraph API used by the
+    text and snapshot extractors, so callers keep working unchanged.
+    """
+
+    text: str = "[嵌套表格层级过深，已截断]"
 
 
 def load_document(path: str | Path) -> ThesisDocument:
@@ -144,7 +170,10 @@ def read_source_text(path: Path) -> str:
         return path.read_text(encoding="utf-8")
     if suffix == ".docx":
         return read_docx_text(path)
-    msg = f"unsupported file type: {path.suffix or 'unknown'}"
+    msg = (
+        f"unsupported file type: {path.suffix or 'unknown'}; "
+        f"expected one of {', '.join(SUPPORTED_SOURCE_SUFFIXES)}"
+    )
     raise ValueError(msg)
 
 
@@ -303,14 +332,22 @@ def iter_docx_paragraphs(document: Any):
             yield from iter_docx_table_paragraphs(table)
 
 
-def iter_docx_table_paragraphs(table: Any):
-    """Iterate paragraphs from a table and its nested cells."""
+def iter_docx_table_paragraphs(table: Any, *, depth: int = 0):
+    """Iterate paragraphs from a table and its nested cells.
+
+    Nesting deeper than :data:`MAX_NESTED_TABLE_DEPTH` is replaced by a short
+    truncation marker instead of recursing forever (a malformed DOCX can
+    otherwise contain a self-referential table cell).
+    """
 
     for row in getattr(table, "rows", []):
         for cell in getattr(row, "cells", []):
             yield from getattr(cell, "paragraphs", [])
             for nested_table in getattr(cell, "tables", []):
-                yield from iter_docx_table_paragraphs(nested_table)
+                if depth >= MAX_NESTED_TABLE_DEPTH:
+                    yield _TruncatedDocxParagraph()
+                    continue
+                yield from iter_docx_table_paragraphs(nested_table, depth=depth + 1)
 
 
 def iter_docx_tables(document: Any):
@@ -322,14 +359,16 @@ def iter_docx_tables(document: Any):
             yield from iter_docx_nested_tables(table)
 
 
-def iter_docx_nested_tables(table: Any):
-    """Iterate nested tables from a table."""
+def iter_docx_nested_tables(table: Any, *, depth: int = 0):
+    """Iterate nested tables from a table, bounded by the nesting depth cap."""
 
+    if depth >= MAX_NESTED_TABLE_DEPTH:
+        return
     for row in getattr(table, "rows", []):
         for cell in getattr(row, "cells", []):
             for nested_table in getattr(cell, "tables", []):
                 yield nested_table
-                yield from iter_docx_nested_tables(nested_table)
+                yield from iter_docx_nested_tables(nested_table, depth=depth + 1)
 
 
 def normalize_docx_paragraph_text(text: str) -> str:
@@ -347,7 +386,9 @@ def build_docx_style_map(document: Any) -> dict[str, dict[str, Any]]:
     """Build a style snapshot map from a python-docx document."""
 
     style_map: dict[str, dict[str, Any]] = {}
-    for style in getattr(document, "styles", []):
+    for index, style in enumerate(getattr(document, "styles", []), start=1):
+        if index > MAX_DOCX_STYLE_COUNT:
+            raise_docx_traversal_limit("styles", MAX_DOCX_STYLE_COUNT)
         style_id = getattr(style, "style_id", None)
         if not style_id:
             continue
@@ -384,6 +425,23 @@ def build_docx_style_map(document: Any) -> dict[str, dict[str, Any]]:
     return resolve_docx_style_map(style_map)
 
 
+def raise_docx_style_cycle(chain: tuple[str, ...]) -> None:
+    """Raise a consistent error for a cyclic ``basedOn`` chain."""
+
+    msg = "cyclic DOCX style inheritance detected: " + " -> ".join(chain)
+    raise ValueError(msg)
+
+
+def raise_docx_style_depth_limit() -> None:
+    """Raise a consistent error for an over-deep ``basedOn`` chain."""
+
+    msg = (
+        "DOCX style inheritance is too deep; "
+        f"maximum depth is {MAX_STYLE_INHERITANCE_DEPTH}"
+    )
+    raise ValueError(msg)
+
+
 def resolve_docx_style_map(
     style_map: dict[str, dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
@@ -391,12 +449,20 @@ def resolve_docx_style_map(
 
     resolved: dict[str, dict[str, Any]] = {}
 
-    def resolve_style(style_id: str) -> dict[str, Any]:
+    def resolve_style(style_id: str, *, chain: tuple[str, ...] = ()) -> dict[str, Any]:
         if style_id in resolved:
             return resolved[style_id]
+        if style_id in chain:
+            raise_docx_style_cycle((*chain, style_id))
+        if len(chain) >= MAX_STYLE_INHERITANCE_DEPTH:
+            raise_docx_style_depth_limit()
         style = style_map.get(style_id, {})
         base_style_id = style.get("based_on")
-        base: dict[str, Any] = resolve_style(base_style_id) if base_style_id else {}
+        base: dict[str, Any] = (
+            resolve_style(base_style_id, chain=(*chain, style_id))
+            if base_style_id
+            else {}
+        )
         merged = {
             "name": style.get("name") or base.get("name"),
             "based_on": base_style_id,
@@ -709,7 +775,10 @@ def normalize_docx_style_name(value: str | None) -> str | None:
 
 
 def resolve_docx_style_snapshot(
-    style_id: str | None, style_map: dict[str, dict[str, Any]] | None = None
+    style_id: str | None,
+    style_map: dict[str, dict[str, Any]] | None = None,
+    *,
+    chain: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Resolve a paragraph style id to its effective formatting snapshot."""
 
@@ -720,7 +789,13 @@ def resolve_docx_style_snapshot(
     style = style_map.get(style_id)
     if style is None:
         return {"name": normalize_docx_style_name(style_id)}
-    base = resolve_docx_style_snapshot(style.get("based_on"), style_map)
+    if style_id in chain:
+        raise_docx_style_cycle((*chain, style_id))
+    if len(chain) >= MAX_STYLE_INHERITANCE_DEPTH:
+        raise_docx_style_depth_limit()
+    base = resolve_docx_style_snapshot(
+        style.get("based_on"), style_map, chain=(*chain, style_id)
+    )
     return {
         "name": normalize_docx_style_name(style.get("name")) or base.get("name"),
         "font_name": style.get("font_name") or base.get("font_name"),
@@ -797,10 +872,22 @@ def remove_title_from_text(text: str, title: str) -> str:
     return "\n".join(kept_lines).strip()
 
 
+def mermaid_fenced_line_indices(text: str) -> set[int]:
+    """Return line indices covered by mermaid fences, including unclosed ones."""
+
+    indices: set[int] = set()
+    for match in MERMAID_FENCE_PATTERN.finditer(text):
+        start_line = text.count("\n", 0, match.start())
+        end_line = text.count("\n", 0, match.end())
+        indices.update(range(start_line, end_line + 1))
+    return indices
+
+
 def parse_sections(text: str) -> tuple[str, list[Section]]:
     """Split text into thesis sections using common heading patterns."""
 
     lines = text.splitlines()
+    fenced_lines = mermaid_fenced_line_indices(text)
     headings = [
         HeadingMatch(
             line_index=index,
@@ -810,7 +897,8 @@ def parse_sections(text: str) -> tuple[str, list[Section]]:
             heading=heading[3],
         )
         for index, raw_line in enumerate(lines)
-        if (stripped := raw_line.strip())
+        if index not in fenced_lines
+        and (stripped := raw_line.strip())
         and (heading := match_section_heading(stripped)) is not None
     ]
 

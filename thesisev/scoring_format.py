@@ -213,9 +213,9 @@ def score_format_rules(
     deductions: list[str] = []
     suggestions: list[str] = []
     deduction = 0.0
-    seen_penalty_keys: set[str] = set()
+    seen_penalty_keys: set[tuple[Any, ...]] = set()
 
-    for rule in rules:
+    for index, rule in enumerate(rules):
         signal = normalize_rule_check(rule)
         signal_type = str(signal.get("type", "")).strip()
         suggestion = build_rule_suggestion(rule)
@@ -240,7 +240,20 @@ def score_format_rules(
             rule_evidence = f"{rule_evidence}；期望 {expected_text}"
         evidence.append(rule_evidence)
         if matched:
-            penalty_key = str(rule.get("id") or rule.get("label") or "").strip()
+            # Only a real, repeated id within the same section is a duplicate.
+            # Rules without an id each score independently: an empty penalty
+            # key must never collapse two distinct violations into one.
+            section = str(rule.get("section", "")).strip()
+            rule_id = str(rule.get("id") or "").strip()
+            if rule_id:
+                penalty_key: tuple[Any, ...] = ("id", section, rule_id)
+            else:
+                penalty_key = (
+                    "anonymous",
+                    section,
+                    str(rule.get("label") or "").strip(),
+                    index,
+                )
             if penalty_key in seen_penalty_keys:
                 continue
             seen_penalty_keys.add(penalty_key)
@@ -323,10 +336,10 @@ def evaluate_docx_expected_rule(
     """Evaluate a docx-style expected rule against the stored snapshot.
 
     Paragraph-level expectations (``paragraph.*`` / ``run.*`` /
-    ``paragraph_format.*``) are judged as a compliance ratio across every
-    applicable paragraph instead of a single best-matching sample. Other
-    expectations (``table.*`` / ``section.*`` / ``document.*``) describe
-    page/table-global properties and keep first-hit semantics.
+    ``paragraph_format.*``) and table/page-section expectations (``table.*`` /
+    ``section.*``) are judged as a compliance ratio across every applicable
+    target instead of a single best-matching sample. Only document-global
+    scalar properties (``document.*``) are looked up once in the snapshot.
 
     Returns ``(verdict, evidence)`` where ``verdict`` is ``True`` on pass,
     ``False`` on failure, and ``None`` when the rule cannot be judged from the
@@ -344,6 +357,11 @@ def evaluate_docx_expected_rule(
         return None, f"{rule['label']}: 无可判定的期望项，需人工核对"
     if any(_is_paragraph_expected_path(item) for item in expected):
         return evaluate_docx_paragraph_rule(snapshot, rule, expected, check)
+    if any(
+        str(item.get("path", "")).strip().startswith(("table.", "section."))
+        for item in expected
+    ):
+        return evaluate_docx_multi_target_rule(snapshot, rule, expected)
     return evaluate_docx_single_target_rule(snapshot, rule, expected)
 
 
@@ -391,6 +409,90 @@ def evaluate_docx_single_target_rule(
         if not matched:
             all_matched = False
     return all_matched, f"{label}: {'；'.join(results)}"
+
+
+def evaluate_docx_multi_target_rule(
+    snapshot: dict[str, Any], rule: dict[str, Any], expected: list[dict[str, Any]]
+) -> tuple[bool | None, str]:
+    """Judge table/section expectations across every matching snapshot item.
+
+    A single well-formatted table must not hide a violating second table. The
+    same global compliance ratio used for paragraph rules applies here, so a
+    rule passes only when sufficiently many targets are compliant.
+    """
+
+    label = str(rule.get("label") or rule.get("id") or "").strip()
+    notes: list[str] = []
+    passed = True
+    for root, snapshot_key, display in (
+        ("table", "tables", "表格"),
+        ("section", "sections", "页面节"),
+    ):
+        items = [
+            item
+            for item in expected
+            if str(item.get("path", "")).strip().startswith(f"{root}.")
+        ]
+        if not items:
+            continue
+        targets = snapshot.get(snapshot_key, [])
+        candidates = (
+            [item for item in targets if isinstance(item, dict)]
+            if isinstance(targets, list)
+            else []
+        )
+        if not candidates:
+            return None, f"{label}: 文档中未找到{display}，需人工核对"
+
+        compliant = 0
+        failures: list[str] = []
+        for target in candidates:
+            target_failures: list[str] = []
+            for item in items:
+                path = str(item.get("path", "")).strip()
+                remainder = path.partition(".")[2]
+                actual = (
+                    resolve_section_value(target, remainder)
+                    if root == "section"
+                    else target.get(remainder)
+                )
+                expected_value = item.get("value")
+                if not compare_docx_expected_value(path, actual, expected_value):
+                    target_failures.append(
+                        f"{path}: 期望 {format_docx_expected_scalar(expected_value)}，"
+                        f"实际 {format_docx_expected_scalar(actual)}"
+                    )
+            if not target_failures:
+                compliant += 1
+            elif len(failures) < 3:
+                failures.append(
+                    f"{display} #{len(failures) + 1}: {'；'.join(target_failures)}"
+                )
+
+        ratio = compliant / max(len(candidates), 1)
+        target_passed = ratio >= DOCX_PARAGRAPH_COMPLIANCE_RATIO
+        passed = passed and target_passed
+        note = f"{display}合规 {compliant}/{len(candidates)}（{ratio * 100:.1f}%）"
+        if not target_passed:
+            note += (
+                f"，期望至少 {DOCX_PARAGRAPH_COMPLIANCE_RATIO * 100:g}% 合规"
+                f"；反例：{'；'.join(failures)}"
+            )
+        notes.append(note)
+
+    global_items = [
+        item
+        for item in expected
+        if not str(item.get("path", "")).strip().startswith(("table.", "section."))
+    ]
+    if global_items:
+        global_verdict, global_evidence = evaluate_docx_single_target_rule(
+            snapshot, rule, global_items
+        )
+        if global_verdict is not True:
+            passed = False
+        notes.append(global_evidence)
+    return passed, f"{label}: {'；'.join(notes)}"
 
 
 def evaluate_docx_paragraph_rule(
@@ -684,19 +786,25 @@ def resolve_from_first_table(snapshot: dict[str, Any], remainder: str) -> Any:
     return None if table is None else table.get(remainder)
 
 
+_SECTION_PROPERTY_NAMES = {
+    "top_margin": "top_margin_pt",
+    "bottom_margin": "bottom_margin_pt",
+    "left_margin": "left_margin_pt",
+    "right_margin": "right_margin_pt",
+}
+
+
+def resolve_section_value(section: dict[str, Any], remainder: str) -> Any:
+    """Resolve a page-section property from one section snapshot."""
+
+    return section.get(_SECTION_PROPERTY_NAMES.get(remainder, remainder))
+
+
 def resolve_from_first_section(snapshot: dict[str, Any], remainder: str) -> Any:
     """Resolve a section property from the first section snapshot."""
 
     section = _first_snapshot_item(snapshot, "sections")
-    if section is None:
-        return None
-    mapping = {
-        "top_margin": "top_margin_pt",
-        "bottom_margin": "bottom_margin_pt",
-        "left_margin": "left_margin_pt",
-        "right_margin": "right_margin_pt",
-    }
-    return section.get(mapping.get(remainder, remainder))
+    return None if section is None else resolve_section_value(section, remainder)
 
 
 def compare_docx_expected_value(path: str, actual: Any, expected: Any) -> bool:
@@ -792,11 +900,14 @@ def parse_length_to_points(value: Any) -> float | None:
     if not match:
         return None
     magnitude = float(match.group(0))
-    if "cm" in text:
+    # Match units as whole tokens: a bare substring test treats "5min" as
+    # five inches (360pt), inflating the expected length by an order of size.
+    if re.search(r"(?<![A-Za-z])(?:cm|centimeters?|centimetres?)(?![A-Za-z])", text):
         return round(magnitude * 28.3465, 2)
-    if "pt" in text:
+    if re.search(r"(?<![A-Za-z])(?:pt|points?)(?![A-Za-z])", text):
         return round(magnitude, 2)
-    if "in" in text:
+    inch_token = re.search(r"(?<![A-Za-z])(?:inches|inch|in)(?![A-Za-z])", text)
+    if inch_token is not None or "英寸" in text:
         return round(magnitude * 72, 2)
     return round(magnitude, 2)
 

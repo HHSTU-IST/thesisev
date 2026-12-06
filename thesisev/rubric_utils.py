@@ -3,10 +3,23 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, cast
+
+logger = logging.getLogger(__name__)
+
+#: A numeric string is a single complete number, optionally surrounded by
+#: whitespace/Chinese explanation ("8分", "得8.5分"). Reject partial matches
+#: such as "1e3" -> 1 or "8/10" -> 8 instead of silently reading the first
+#: digits. Scientific notation is parsed in full.
+_NUMERIC_TEXT_RE = re.compile(
+    r"^[\s\u4e00-\u9fff:：,，。；;]*"
+    r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
+    r"[\s\u4e00-\u9fff:：,，。；;]*$"
+)
 
 
 @dataclass(slots=True)
@@ -162,10 +175,11 @@ def coerce_finite_number(value: Any, *, field: str) -> float:
     """Coerce a numeric-or-numeric-string value into a finite float.
 
     Accepts ``int``/``float`` directly and tolerates the numeric strings an LLM
-    commonly emits (``"8"``, ``"8.5"``, ``"8分"``) by extracting the first
-    number. Booleans, missing values, unparseable text, and non-finite results
-    still raise, so callers degrade deterministically rather than propagating a
-    corrupt number into the score.
+    commonly emits (``"8"``, ``"8.5"``, ``"8分"``) when the whole string is a
+    single number. Scientific notation such as ``"1e3"`` is honored in full;
+    mixed expressions such as ``"8/10"`` are rejected rather than truncated to
+    their first digits. Booleans, missing values, unparseable text, and
+    non-finite results still raise, so callers degrade deterministically.
     """
 
     if isinstance(value, bool):
@@ -174,11 +188,11 @@ def coerce_finite_number(value: Any, *, field: str) -> float:
     if isinstance(value, int | float):
         number = float(value)
     elif isinstance(value, str):
-        match = re.search(r"-?\d+(?:\.\d+)?", value.strip())
+        match = _NUMERIC_TEXT_RE.fullmatch(value.strip())
         if match is None:
             msg = f"{field} must be numeric"
             raise ValueError(msg)
-        number = float(match.group(0))
+        number = float(match.group(1))
     else:
         msg = f"{field} must be numeric"
         raise TypeError(msg)
@@ -242,13 +256,17 @@ def parse_rubric_criterion(criterion: Any) -> str:
 
 
 def parse_rubric_score(score: Any) -> float:
-    """Parse a rubric score as a numeric value."""
+    """Parse a rubric score as a non-negative numeric value."""
 
     if isinstance(score, bool):
         msg = "rubric score must be numeric"
         raise TypeError(msg)
     if isinstance(score, int | float):
-        return float(score)
+        number = float(score)
+        if number < 0:
+            msg = f"rubric score must not be negative: {score}"
+            raise ValueError(msg)
+        return number
     msg = "rubric score must be numeric"
     raise TypeError(msg)
 
@@ -304,6 +322,10 @@ def normalize_rubric_items(
     normalized = []
     for item in items:
         name = normalize_criterion_name(item.get("criterion", ""))
+        max_score = parse_score_value(item.get("score", 0))
+        if max_score < 0:
+            msg = f"rubric max_score must not be negative: name={name!r}"
+            raise ValueError(msg)
         normalized.append(
             RubricItem(
                 name=name,
@@ -311,7 +333,7 @@ def normalize_rubric_items(
                     item.get("standard", item.get("standards", []))
                 ),
                 evaluation=str(item.get("evaluation") or "llm").strip().lower(),
-                max_score=parse_score_value(item.get("score", 0)),
+                max_score=max_score,
                 key=str(item.get("key") or infer_rubric_key(name)).strip() or name,
             )
         )
@@ -326,17 +348,45 @@ def merge_rubric_items(
 ) -> list[RubricItem]:
     """Overlay uploaded rubric scores onto default criteria.
 
-    Uploaded items replace defaults by stable key first, then by name.
-    Uploaded items that match neither are ignored, preserving the original
-    ordering and preventing unknown criteria from leaking into the rubric.
+    Only the stable ``key`` is an identity. Matching an upload by its display
+    ``name`` as well would let an unrelated key with a default's name silently
+    overwrite that default. Uploads with an unknown or missing key are ignored
+    (with a warning), preserving order and preventing unknown criteria from
+    leaking into the rubric.
     """
 
+    default_keys = {item.key for item in default_items if item.key}
     overlay: dict[str, RubricItem] = {}
     for item in uploaded_items:
-        overlay[item.key or item.name] = item
-        overlay[item.name] = item
+        if not item.key:
+            logger.warning(
+                "ignoring uploaded rubric item without a key: name=%r", item.name
+            )
+            continue
+        if item.key not in default_keys:
+            logger.warning(
+                "ignoring uploaded rubric item with unmatched key=%r (name=%r)",
+                item.key,
+                item.name,
+            )
+            continue
+        overlay[item.key] = item
 
-    return [overlay.get(item.key or item.name, item) for item in default_items]
+    merged: list[RubricItem] = []
+    for item in default_items:
+        replacement = overlay.get(item.key)
+        if replacement is None:
+            merged.append(item)
+            continue
+        if replacement.name != item.name:
+            logger.warning(
+                "rubric overlay for key=%r renamed %r to %r",
+                item.key,
+                item.name,
+                replacement.name,
+            )
+        merged.append(replacement)
+    return merged
 
 
 def parse_format_requirement_label(label: Any) -> str:
@@ -357,10 +407,11 @@ def stringify_format_requirement_value(value: Any) -> str:
             msg = "format requirement value must not be empty"
             raise ValueError(msg)
         return text
-    if isinstance(value, int | float):
-        return str(value)
+    # bool is a subclass of int: check it first so true renders as "true".
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, int | float):
+        return str(value)
     if value is None:
         return "null"
     if isinstance(value, (list, dict)):

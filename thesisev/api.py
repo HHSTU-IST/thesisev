@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import sys
 import threading
+import time
 import uuid
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from json import JSONDecodeError
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -18,7 +24,7 @@ from fastapi.requests import Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -59,7 +65,10 @@ class EvaluateUploadSizeLimitMiddleware:
         self.max_body_bytes = max_body_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope.get("path") != "/evaluate/upload":
+        if (
+            scope["type"] != "http"
+            or scope.get("path", "").rstrip("/") != "/evaluate/upload"
+        ):
             await self.app(scope, receive, send)
             return
 
@@ -93,16 +102,25 @@ class EvaluateUploadSizeLimitMiddleware:
             await self.send_too_large_response(scope, receive, send)
 
     def is_oversized_by_header(self, scope: Scope) -> bool:
-        """Check Content-Length when the client provides one."""
+        """Check every Content-Length header when the client provides one.
 
-        headers = dict(scope.get("headers") or [])
-        content_length = headers.get(b"content-length")
-        if not content_length:
+        ``dict(scope["headers"])`` silently keeps only the last value of a
+        repeated header.  Conflicting (or negative/non-numeric) lengths are
+        therefore treated as oversized rather than trusting the last one.
+        """
+
+        lengths = [
+            value.decode("latin-1").strip()
+            for name, value in scope.get("headers") or []
+            if name.lower() == b"content-length"
+        ]
+        if not lengths:
             return False
-        try:
-            return int(content_length) > self.max_body_bytes
-        except ValueError:
-            return False
+        if len(lengths) > 1 or not all(
+            length.isascii() and length.isdigit() for length in lengths
+        ):
+            return True
+        return int(lengths[0]) > self.max_body_bytes
 
     async def send_too_large_response(
         self, scope: Scope, receive: Receive, send: Send
@@ -149,6 +167,28 @@ class EvaluateRequest(BaseModel):
     )
 
 
+def validate_upload_generation_params(
+    *, temperature: float, max_tokens: int | None
+) -> None:
+    """Apply :class:`EvaluateRequest`'s constraints to multipart form fields.
+
+    The upload route receives its values as bare ``Form`` parameters, so the
+    Pydantic body validation never runs for them.  Reuse the request model's
+    field constraints here to keep both entry points consistent.
+    """
+
+    try:
+        EvaluateRequest.model_validate(
+            {
+                "path": "",
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+        )
+    except ValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 class StructureRequest(BaseModel):
     """Request body for structure-only parsing."""
 
@@ -173,6 +213,9 @@ app = FastAPI(
 HISTORY_DIR = data_dir()
 HISTORY_PATH = HISTORY_DIR / "history.json"
 HISTORY_TMP_PATH = HISTORY_DIR / "history.json.tmp"
+HISTORY_LOCK_PATH = HISTORY_DIR / "history.json.lock"
+_HISTORY_LOCK_TIMEOUT_SECONDS = 10.0
+_HISTORY_LOCK_STALE_SECONDS = 300.0
 UPLOAD_DIR = HISTORY_DIR / "uploads"
 MAX_HISTORY_ITEMS = get_int("api", "max_history_items")
 MAX_EVALUATE_UPLOAD_BYTES = get_int("api", "max_upload_bytes")
@@ -287,13 +330,20 @@ def get_evaluation_job(job_id: str) -> dict[str, Any] | None:
         return dict(record) if record is not None else None
 
 
-def update_evaluation_job(job_id: str, **fields: Any) -> None:
-    """Update job fields under the registry lock."""
+def update_evaluation_job(job_id: str, **fields: Any) -> bool:
+    """Update job fields under the registry lock, unless already terminal.
+
+    Returns whether the write happened.  This guards every write, not just
+    finalization: a worker that starts after the reaper failed its job must
+    not flip it back to ``running`` and then to ``done``.
+    """
 
     with _JOB_LOCK:
         record = _JOBS.get(job_id)
-        if record is not None:
-            record.update(fields)
+        if record is None or record["status"] in TERMINAL_JOB_STATUSES:
+            return False
+        record.update(fields)
+        return True
 
 
 def finalize_evaluation_job(job_id: str, **fields: Any) -> bool:
@@ -337,7 +387,17 @@ def reap_stale_jobs(now: datetime | None = None) -> list[str]:
                 started = datetime.fromisoformat(stamp)
             except ValueError:
                 continue
-            if (reference - started).total_seconds() > JOB_TIMEOUT_SECONDS:
+            if started.tzinfo is None:
+                # Legacy records may carry a naive timestamp; treat it as UTC
+                # so subtracting from an aware reference cannot raise.
+                started = started.replace(tzinfo=UTC)
+            if started > reference:
+                # A future timestamp is unusable for a deadline and would
+                # otherwise let a stuck job escape the reaper forever.
+                expired = True
+            else:
+                expired = (reference - started).total_seconds() > JOB_TIMEOUT_SECONDS
+            if expired:
                 record["status"] = "error"
                 record["error"] = f"evaluation timed out after {JOB_TIMEOUT_SECONDS}s"
                 reaped.append(key)
@@ -366,12 +426,17 @@ def run_evaluation_job(
     server that is slow to answer never delays the HTTP response.
     """
 
-    update_evaluation_job(
+    claimed = update_evaluation_job(
         job_id,
         status="running",
         started_at=datetime.now(UTC).isoformat(timespec="seconds"),
     )
     try:
+        # The reaper may have failed this job between registration and the
+        # worker claiming it.  Discard this late result, but still clean up
+        # the uploaded file (see ``finally`` below).
+        if not claimed:
+            return
         model_config = build_model_config(
             engine=engine,
             provider=provider,
@@ -389,20 +454,27 @@ def run_evaluation_job(
             rubric=rubric_summary,
             format_requirements=format_summary,
         )
+        # Serialization and metadata injection belong inside the guarded
+        # block: any failure here must leave the job in a terminal error
+        # state instead of stranding it in ``running``.
+        payload = result.to_dict()
+        if rubric_summary is not None:
+            payload["metadata"]["rubric"] = rubric_summary
+        if format_summary is not None:
+            payload["metadata"]["format_requirements"] = format_summary
+        payload["metadata"]["preset"] = preset
+        if not finalize_evaluation_job(job_id, status="done", result=payload):
+            return
+        try:
+            append_history(result)
+        except Exception as exc:  # noqa: BLE001 - history must never fail a job
+            # History is best-effort: the result is already attached to the
+            # terminal job, so keep it and merely report the failed write.
+            logger.warning("history write failed for job %s: %s", job_id, exc)
     except Exception as exc:  # noqa: BLE001 - record any failure on the job
         finalize_evaluation_job(job_id, status="error", error=str(exc))
-        return
     finally:
         cleanup_upload_file(source)
-
-    payload = result.to_dict()
-    if rubric_summary is not None:
-        payload["metadata"]["rubric"] = rubric_summary
-    if format_summary is not None:
-        payload["metadata"]["format_requirements"] = format_summary
-    payload["metadata"]["preset"] = preset
-    if finalize_evaluation_job(job_id, status="done", result=payload):
-        append_history(result)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -500,6 +572,7 @@ async def evaluate_upload(
     result instead of blocking the event loop for the whole review.
     """
 
+    validate_upload_generation_params(temperature=temperature, max_tokens=max_tokens)
     try:
         rubric_filename, format_filename = resolve_preset_files(preset)
         source = await resolve_thesis_source(file)
@@ -518,20 +591,31 @@ async def evaluate_upload(
         raise HTTPException(
             status_code=429, detail="too many evaluations in progress; retry shortly"
         )
-    _EVALUATE_EXECUTOR.submit(
-        run_evaluation_job,
-        job_id=job["job_id"],
-        source=source,
-        engine=engine,
-        provider=provider,
-        model=model,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        rubric_filename=rubric_filename,
-        rubric_summary=rubric_summary,
-        format_summary=format_summary,
-        preset=preset,
-    )
+    try:
+        _EVALUATE_EXECUTOR.submit(
+            run_evaluation_job,
+            job_id=job["job_id"],
+            source=source,
+            engine=engine,
+            provider=provider,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            rubric_filename=rubric_filename,
+            rubric_summary=rubric_summary,
+            format_summary=format_summary,
+            preset=preset,
+        )
+    except Exception as exc:
+        # A shutdown/broken executor never runs the worker's finally block,
+        # so this path owns both the registry entry and the uploaded file.
+        with _JOB_LOCK:
+            _JOBS.pop(job["job_id"], None)
+        cleanup_upload_file(source)
+        logger.exception("could not queue evaluation job %s", job["job_id"])
+        raise HTTPException(
+            status_code=500, detail="could not queue evaluation"
+        ) from exc
     return ApiResponse(
         ok=True,
         mode="evaluate_upload",
@@ -583,6 +667,45 @@ def validate_suffix(suffix: str) -> None:
         raise HTTPException(status_code=400, detail=msg)
 
 
+_UPLOAD_MAGIC_READ_BYTES = 4096
+_DOCX_ZIP_MAGIC = b"PK\x03\x04"
+
+
+def _is_valid_markdown_head(head: bytes) -> bool:
+    """Check that the leading bytes are non-empty, binary-free UTF-8 text."""
+
+    if not head or b"\x00" in head:
+        return False
+    try:
+        return bool(head.decode("utf-8").strip())
+    except UnicodeDecodeError as exc:
+        if exc.end != len(head) or len(head) - exc.start > 3:
+            return False
+        # The read window can end in the middle of a multi-byte character.
+        try:
+            return bool(head[: exc.start].decode("utf-8").strip())
+        except UnicodeDecodeError:
+            return False
+
+
+async def validate_upload_content(file: UploadFile, suffix: str) -> None:
+    """Reject uploads whose leading bytes do not match their declared type.
+
+    A suffix alone is attacker-controlled: check the file signature before
+    anything is persisted to disk.  The stream is rewound so the normal
+    storage path still reads the whole file from the beginning.
+    """
+
+    await file.seek(0)
+    head = await file.read(_UPLOAD_MAGIC_READ_BYTES)
+    await file.seek(0)
+    if suffix == ".docx":
+        if not head.startswith(_DOCX_ZIP_MAGIC):
+            raise HTTPException(status_code=400, detail="invalid docx file signature")
+    elif not _is_valid_markdown_head(head):
+        raise HTTPException(status_code=400, detail="invalid markdown file content")
+
+
 def validate_rubric_suffix(suffix: str) -> None:
     """Validate supported rubric file suffixes."""
 
@@ -601,6 +724,7 @@ async def resolve_thesis_source(file: UploadFile | None) -> Path:
     filename = file.filename or "upload.md"
     suffix = Path(filename).suffix.lower() or ".md"
     validate_suffix(suffix)
+    await validate_upload_content(file, suffix)
     return await store_upload_file(file, slot="thesis", default_name="upload.md")
 
 
@@ -725,39 +849,102 @@ def run_api() -> None:
     uvicorn.run("thesisev.api:app", host="127.0.0.1", port=8000, reload=False)
 
 
+def _reap_stale_history_lock(path: Path) -> None:
+    """Reclaim a lock file left behind by a crashed process."""
+
+    try:
+        modified = path.stat().st_mtime
+    except FileNotFoundError:
+        return
+    if time.time() - modified > _HISTORY_LOCK_STALE_SECONDS:
+        path.unlink(missing_ok=True)
+
+
+@contextmanager
+def _history_file_lock() -> Iterator[None]:
+    """Hold an ``O_EXCL`` lock file for the whole read-modify-write window.
+
+    Threads are covered by ``_HISTORY_LOCK``; this file lock adds exclusion
+    between processes.  Waiting times out rather than writing unlocked, and
+    a lock left behind by a dead process is reclaimed after a cutoff.
+    """
+
+    HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + _HISTORY_LOCK_TIMEOUT_SECONDS
+    while True:
+        try:
+            descriptor = os.open(
+                HISTORY_LOCK_PATH,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                0o644,
+            )
+        except FileExistsError:
+            _reap_stale_history_lock(HISTORY_LOCK_PATH)
+            if time.monotonic() >= deadline:
+                msg = "timed out waiting for the history file lock"
+                raise TimeoutError(msg)
+            time.sleep(0.02)
+            continue
+        break
+    try:
+        os.write(descriptor, str(os.getpid()).encode("ascii"))
+        yield
+    finally:
+        os.close(descriptor)
+        HISTORY_LOCK_PATH.unlink(missing_ok=True)
+
+
+@contextmanager
+def _history_lock() -> Iterator[None]:
+    """Serialize history access across both threads and processes."""
+
+    with _HISTORY_LOCK, _history_file_lock():
+        yield
+
+
+def _fsync_history_directory() -> None:
+    """Persist the directory entry after the atomic swap (POSIX only)."""
+
+    if sys.platform == "win32":
+        return
+    descriptor = os.open(HISTORY_DIR, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def append_history(result: EvaluationResult) -> None:
     """Append a compact evaluation summary to local history.
 
-    Within a single process, the read/insert/write runs under
-    ``_HISTORY_LOCK`` and the file is swapped atomically via ``Path.replace``,
-    so concurrent evaluations cannot tear or corrupt the file.  The lock is
-    process-local: on a multi-worker / multi-process deployment two appends
-    can still interleave and lose an update (last-writer-wins), and the swap
-    does not ``fsync``, so an OS crash right after the write may drop the
-    newest entry.  History durability therefore assumes the same single-process
-    posture as the job queue above.
+    The read/insert/write holds both the in-process lock and a cross-process
+    lock file, so concurrent workers cannot lose each other's entries.  The
+    temp file is flushed and fsynced before ``os.replace`` swaps it in (and
+    the directory entry is fsynced on POSIX).  The job queue itself remains
+    single-process only -- see the note above ``_JOBS``.
     """
 
-    with _HISTORY_LOCK:
-        HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+    with _history_lock():
         items = read_history_unlocked()
         items.insert(0, build_history_entry(result))
-        HISTORY_TMP_PATH.write_text(
-            json.dumps(
+        with HISTORY_TMP_PATH.open("w", encoding="utf-8") as output:
+            json.dump(
                 items[:MAX_HISTORY_ITEMS],
+                output,
                 ensure_ascii=False,
                 indent=2,
                 allow_nan=False,
-            ),
-            encoding="utf-8",
-        )
-        HISTORY_TMP_PATH.replace(HISTORY_PATH)
+            )
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(HISTORY_TMP_PATH, HISTORY_PATH)
+        _fsync_history_directory()
 
 
 def read_history() -> list[dict[str, Any]]:
     """Read stored history entries from disk."""
 
-    with _HISTORY_LOCK:
+    with _history_lock():
         return read_history_unlocked()
 
 
@@ -810,14 +997,47 @@ def read_history_unlocked() -> list[dict[str, Any]]:
 FORBIDDEN_METADATA_KEYS = frozenset({"api_key"})
 
 
+def _strip_url_userinfo(url: str) -> str | None:
+    """Rebuild a URL without its userinfo; ``None`` means "drop the value"."""
+
+    try:
+        parts = urlsplit(url)
+        if not parts.username and not parts.password:
+            return url
+        host = parts.hostname
+        if host is None:
+            return None
+        port = parts.port
+        netloc = f"[{host}]" if ":" in host else host
+        if port is not None:
+            netloc = f"{netloc}:{port}"
+        return urlunsplit(
+            (parts.scheme, netloc, parts.path, parts.query, parts.fragment)
+        )
+    except ValueError:
+        return None
+
+
+def sanitize_history_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Filter forbidden metadata and strip credentials from URL-like values."""
+
+    cleaned: dict[str, Any] = {}
+    for key, value in metadata.items():
+        if key in FORBIDDEN_METADATA_KEYS:
+            continue
+        if isinstance(value, str) and key.lower().endswith(("url", "endpoint")):
+            sanitized = _strip_url_userinfo(value)
+            if sanitized is not None:
+                cleaned[key] = sanitized
+        else:
+            cleaned[key] = value
+    return cleaned
+
+
 def build_history_entry(result: EvaluationResult) -> dict[str, Any]:
     """Build a compact serialized history entry."""
 
-    model_metadata = {
-        key: value
-        for key, value in (result.metadata.get("model") or {}).items()
-        if key not in FORBIDDEN_METADATA_KEYS
-    }
+    model_metadata = sanitize_history_metadata(result.metadata.get("model") or {})
     return {
         "id": uuid.uuid4().hex,
         "created_at": datetime.now(tz=UTC).isoformat(timespec="seconds"),

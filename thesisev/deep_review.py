@@ -47,10 +47,40 @@ def run_deep_review(
     existing_issues: list[Issue] | None = None,
     max_findings: int = DEFAULT_MAX_FINDINGS,
 ) -> list[Issue]:
-    """Run the optional LLM logic/tone review, degrading safely to empty."""
+    """Run the optional LLM logic/tone review, degrading safely to empty.
 
-    if not model_config.is_available():
-        return []
+    Callers that persist provenance should use
+    :func:`run_deep_review_with_status` so a failed call is never recorded as
+    ``"llm"``.  This wrapper keeps the original list-returning contract.
+    """
+
+    issues, _status = run_deep_review_with_status(
+        document=document,
+        model_config=model_config,
+        existing_issues=existing_issues,
+        max_findings=max_findings,
+    )
+    return issues
+
+
+def run_deep_review_with_status(
+    *,
+    document: ThesisDocument,
+    model_config: ModelConfig,
+    existing_issues: list[Issue] | None = None,
+    max_findings: int = DEFAULT_MAX_FINDINGS,
+) -> tuple[list[Issue], str]:
+    """Return ``(added_issues, source)`` describing which path actually ran.
+
+    ``source`` is ``"llm"`` only when the model answered and its payload was
+    parsed; ``"skipped"`` when no call was attempted (unavailable engine or a
+    non-positive finding budget); ``"failed"`` when a call or parse error
+    degraded to the deterministic result.  On failure the issues are exactly
+    what a run without deep review would have produced.
+    """
+
+    if not model_config.is_available() or max_findings <= 0:
+        return [], "skipped"
     prompt = build_deep_review_prompt(document)
     try:
         model = create_chat_model(model_config)
@@ -73,7 +103,7 @@ def run_deep_review(
         findings = normalize_deep_review_findings(payload)
     except Exception as exc:  # noqa: BLE001 - deep review is optional, degrade to []
         logger.warning("deep review skipped after LLM failure: %s", exc)
-        return []
+        return [], "failed"
     deep_issues = [
         to_deep_review_issue(document=document, finding=finding) for finding in findings
     ]
@@ -87,7 +117,7 @@ def run_deep_review(
         added.append(issue)
         if len(added) >= max_findings:
             break
-    return added
+    return added, "llm"
 
 
 def build_deep_review_prompt(document: ThesisDocument) -> str:

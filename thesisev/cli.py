@@ -21,6 +21,7 @@ from thesisev.models import (
     TechnologyStackItem,
     ThesisDocument,
 )
+from thesisev.parser import SUPPORTED_SOURCE_SUFFIXES
 from thesisev.service import (
     evaluate_document,
     resolve_preset_files,
@@ -106,6 +107,11 @@ def main() -> int:
         parser.error(f"file not found: {source}")
     if not source.is_file():
         parser.error(f"path is not a file: {source}")
+    if source.suffix.lower() not in SUPPORTED_SOURCE_SUFFIXES:
+        parser.error(
+            f"unsupported file type: {source.suffix or 'unknown'}; "
+            f"expected one of {', '.join(SUPPORTED_SOURCE_SUFFIXES)}"
+        )
     if args.output == "structure":
         document = structure_document(source)
         if args.json:

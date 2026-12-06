@@ -265,9 +265,15 @@ def assess_comment(*, comment: str, title: str, keywords: list[str]) -> dict[str
 
 
 def reinforce_keyword_coverage(comment: str, missing_keywords: list[str]) -> str:
-    """Append missing keywords to the opening sentence when needed."""
+    """Prefix the comment with the missing keywords when coverage falls short.
+
+    LLM-written prose rarely contains the template phrase ``"等内容展开"``,
+    so replacing that literal used to be a silent no-op.  A short, explicit
+    keyword clause works for any wording and stays readable as a lead-in.
+    """
 
     if not missing_keywords:
         return comment
     addition = "、".join(missing_keywords[:2])
-    return comment.replace("等内容展开", f"、{addition}等内容展开", 1)
+    prefix = f"关键词覆盖：{addition}。"
+    return f"{prefix}{comment}" if comment else prefix

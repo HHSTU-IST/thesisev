@@ -22,7 +22,7 @@ from thesisev.analyzers import (
     split_technology_stack,
 )
 from thesisev.commentary import generate_comment
-from thesisev.deep_review import run_deep_review
+from thesisev.deep_review import run_deep_review_with_status
 from thesisev.llm import ModelConfig, build_model_config
 from thesisev.models import EvaluationResult, Issue, ThesisDocument
 from thesisev.parser import load_document
@@ -122,14 +122,14 @@ def evaluate_document(
         model_config=runtime_model_config,
     )
     available = runtime_model_config.is_available()
+    deep_issues: list[Issue] = []
+    deep_review_source = "skipped"
     if available:
-        deep_issues = run_deep_review(
+        deep_issues, deep_review_source = run_deep_review_with_status(
             document=document, model_config=runtime_model_config, existing_issues=issues
         )
         if deep_issues:
             issues = [*issues, *deep_issues]
-    else:
-        deep_issues: list[Issue] = []
     return EvaluationResult(
         document=document,
         statistics=statistics,
@@ -161,13 +161,13 @@ def evaluate_document(
                 "writing_detection": "local",
                 "writing_evaluation": "local",
                 "logic_detection": "local",
-                "logic_deep_review": ("llm" if available else "skipped"),
+                "logic_deep_review": deep_review_source,
                 "content_evaluation": comment_source,
                 "llm_input": "content_context_only",
             },
             "model": runtime_model_config.to_metadata(),
             "deep_review": {
-                "source": "llm" if available else "skipped",
+                "source": deep_review_source,
                 "added_count": len(deep_issues),
             },
         },

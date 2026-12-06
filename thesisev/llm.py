@@ -34,6 +34,7 @@ import os
 import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -81,7 +82,9 @@ FALLBACK_MAX_TOKENS = get_int("llm", "fallback_max_tokens")
 
 #: DeepSeek retired the ``deepseek-chat`` / ``deepseek-reasoner`` aliases on
 #: 2026-07-24; requests to them now fail with an HTTP error.  The documented
-#: model IDs are ``deepseek-flash`` and ``deepseek-v4-pro``.
+#: model IDs are ``deepseek-flash`` and ``deepseek-v4-pro``.  There is no
+#: published old-to-new mapping, so :func:`build_model_config` rejects a
+#: retired alias instead of silently substituting a different model.
 RETIRED_DEEPSEEK_MODELS = frozenset({"deepseek-chat", "deepseek-reasoner"})
 
 #: Ollama's OpenAI-compatible route drops an unknown ``num_ctx`` key while
@@ -108,6 +111,30 @@ def _as_optional_str(value: object) -> str | None:
     if isinstance(value, str) and value.strip():
         return value.strip()
     return None
+
+
+def _redact_url_userinfo(url: str | None) -> str | None:
+    """Remove ``user:pass@`` from a URL before it is written to metadata.
+
+    A base URL is persisted in ``data/history.json``; keeping embedded
+    credentials there would leak them to every later reader.  URLs without
+    userinfo are returned byte-for-byte unchanged.
+    """
+
+    if not url or "@" not in url:
+        return url
+    parts = urllib.parse.urlsplit(url)
+    if "@" not in parts.netloc:
+        return url
+    return urllib.parse.urlunsplit(
+        (
+            parts.scheme,
+            parts.netloc.rpartition("@")[2],
+            parts.path,
+            parts.query,
+            parts.fragment,
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,7 +424,7 @@ class ModelConfig:
             "temperature": self.temperature,
             "max_tokens": self.output_tokens,
             "timeout": self.timeout,
-            "base_url": self.base_url,
+            "base_url": _redact_url_userinfo(self.base_url),
             "requires_credential": self.requires_credential,
             "credential_source": self.credential_source,
             "available": self.is_available(),
@@ -421,11 +448,27 @@ def build_model_config(
     ``provider`` wins over ``engine`` because the engine is derived from the
     provider; ``engine`` exists so a caller can switch modes without knowing
     which provider backs each one.  ``max_tokens=None`` selects the provider's
-    own default.
+    own default.  Blank (whitespace-only) ``provider`` / ``model`` values count
+    as unset and fall back to the engine / provider defaults.  A retired
+    DeepSeek alias is rejected rather than sent to an API that no longer
+    accepts it.
     """
 
-    resolved_provider = (provider or _provider_for_engine(engine)).strip().lower()
-    resolved_model = (model or default_model_for_provider(resolved_provider)).strip()
+    resolved_provider = (
+        (_as_optional_str(provider) or _provider_for_engine(engine)).strip().lower()
+    )
+    resolved_model = (
+        _as_optional_str(model) or default_model_for_provider(resolved_provider)
+    ).strip()
+    if (
+        resolved_provider == "deepseek"
+        and resolved_model.lower() in RETIRED_DEEPSEEK_MODELS
+    ):
+        msg = (
+            f"model {resolved_model!r} is a retired DeepSeek alias; "
+            "use 'deepseek-flash' or 'deepseek-v4-pro'"
+        )
+        raise ValueError(msg)
     return ModelConfig(
         provider=resolved_provider,
         model=resolved_model,
@@ -548,7 +591,13 @@ def create_openai_compatible_chat_model(
     extra_body: dict[str, Any],
     placeholder_api_key: str | None = None,
 ) -> ChatOpenAI:
-    """Build a client for a provider that speaks the OpenAI protocol."""
+    """Build a client for a provider that speaks the OpenAI protocol.
+
+    A remote provider must get its credential from its own config or a
+    placeholder.  Never omit ``api_key`` for one: the OpenAI SDK would then
+    fall back to ``OPENAI_API_KEY`` and send that unrelated secret to this
+    provider's endpoint.  Local engines keep using their placeholder key.
+    """
 
     kwargs: dict[str, Any] = {
         "model": config.model,
@@ -561,6 +610,12 @@ def create_openai_compatible_chat_model(
     api_key = config.api_key or placeholder_api_key
     if api_key is not None:
         kwargs["api_key"] = api_key
+    elif config.requires_credential:
+        msg = (
+            f"provider {config.provider!r} requires an API key; refusing to use "
+            "the SDK's OPENAI_API_KEY fallback for a different endpoint"
+        )
+        raise ValueError(msg)
     return ChatOpenAI(**kwargs)
 
 

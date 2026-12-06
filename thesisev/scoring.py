@@ -122,6 +122,11 @@ THESIS_LOCAL_SCORER_KEYS = frozenset(LOCAL_SCORERS)
 #: placeholder is rejected instead so the item falls back to the local rules.
 PROMPT_PLACEHOLDER = "..."
 
+#: Exceptions that indicate a bug in our own scoring code rather than a bad
+#: provider response or malformed LLM output. These must surface instead of
+#: being silently converted into a local fallback.
+_PROGRAMMING_ERRORS = (TypeError, AttributeError, KeyError, IndexError, NameError)
+
 
 class ScoreReport:
     """Normalized score report derived from rubric criteria."""
@@ -135,6 +140,8 @@ class ScoreReport:
         criteria: list[ScoreCriterion],
         rubric_source: str,
         score_source: str,
+        context_truncated: bool = False,
+        context_section_count: int | None = None,
     ) -> None:
         self.score = score
         self.raw_score = raw_score
@@ -142,6 +149,8 @@ class ScoreReport:
         self.criteria = criteria
         self.rubric_source = rubric_source
         self.score_source = score_source
+        self.context_truncated = context_truncated
+        self.context_section_count = context_section_count
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the report to a JSON-friendly dictionary."""
@@ -152,6 +161,8 @@ class ScoreReport:
             "raw_total": self.raw_total,
             "rubric_source": self.rubric_source,
             "score_source": self.score_source,
+            "context_truncated": self.context_truncated,
+            "context_section_count": self.context_section_count,
             "criteria": [criterion.to_dict() for criterion in self.criteria],
         }
 
@@ -193,6 +204,8 @@ def calculate_score_report(
         criteria=criteria,
         rubric_source=rubric_source,
         score_source=determine_score_source(criteria),
+        context_truncated=bool(content_context.get("context_truncated", False)),
+        context_section_count=content_context.get("context_section_count"),
     )
 
 
@@ -240,11 +253,21 @@ def score_rubric_items(
                         model=shared_model,
                     )
                 )
-            except Exception as exc:  # noqa: BLE001 - degrade one item, never fail the review
-                logger.warning(
-                    "llm scoring failed for %s (rubric=%s); falling back to local: %s",
+            except _PROGRAMMING_ERRORS:
+                # A bug in our own code must not masquerade as a provider issue.
+                logger.exception(
+                    "llm scoring programming error for %s (rubric=%s)",
                     item.name,
                     rubric_filename,
+                )
+                raise
+            except Exception as exc:  # noqa: BLE001 - provider errors are heterogeneous
+                logger.warning(
+                    "llm scoring failed for %s (rubric=%s, error=%s); "
+                    "falling back to local: %s",
+                    item.name,
+                    rubric_filename,
+                    type(exc).__name__,
                     exc,
                 )
                 criteria.append(
@@ -285,6 +308,12 @@ def validate_rubric_local_scorability(
     thesis_tech = is_builtin_preset_rubric(rubric_filename)
     supported = THESIS_LOCAL_SCORER_KEYS | {FORMAT_RUBRIC_KEY}
     for item in rubric_items:
+        if item.max_score < 0:
+            msg = (
+                f"rubric item has negative max_score: name={item.name!r} "
+                f"max_score={item.max_score}"
+            )
+            raise ValueError(msg)
         if item.evaluation == "llm" and not thesis_tech:
             continue
         if (item.key or item.name) in supported or item.name in supported:
@@ -342,8 +371,13 @@ def score_item_with_llm(
             HumanMessage(content=prompt),
         ],
     )
-    payload = parse_llm_json_response(response)
-    criteria = normalize_llm_score_criteria(payload, [rubric_item])
+    try:
+        payload = parse_llm_json_response(response)
+        criteria = normalize_llm_score_criteria(payload, [rubric_item])
+    except (TypeError, KeyError, AttributeError) as exc:
+        # Malformed provider output is a parse failure. Normalize it so the
+        # caller can degrade this one item instead of mistaking it for a bug.
+        raise ValueError(f"invalid llm score payload: {exc}") from exc
     return criteria[0]
 
 
@@ -425,13 +459,20 @@ def score_item_locally(
 
 
 def build_score_report(
-    *, criteria: list[ScoreCriterion], rubric_source: str, score_source: str
+    *,
+    criteria: list[ScoreCriterion],
+    rubric_source: str,
+    score_source: str,
+    context_truncated: bool = False,
+    context_section_count: int | None = None,
 ) -> ScoreReport:
     """Build a normalized score report from criterion scores."""
 
     raw_score = round(sum(item.score for item in criteria), 2)
     raw_total = round(sum(item.max_score for item in criteria), 2)
-    score = round(raw_score / max(raw_total, 1) * 100)
+    # The README formula divides by the actual full score; only a zero total
+    # (no scoring criteria at all) may produce a zero percentage.
+    score = round(raw_score / raw_total * 100) if raw_total > 0 else 0
     return ScoreReport(
         score=max(0, min(100, score)),
         raw_score=raw_score,
@@ -439,6 +480,8 @@ def build_score_report(
         criteria=criteria,
         rubric_source=rubric_source,
         score_source=score_source,
+        context_truncated=context_truncated,
+        context_section_count=context_section_count,
     )
 
 
@@ -450,7 +493,18 @@ _LOCAL_EVALUATION_TOKENS = frozenset({"local", "local_program", "llm_fallback_lo
 
 
 def determine_score_source(criteria: list[ScoreCriterion]) -> str:
-    """Summarize how the final score was produced."""
+    """Summarize how the final score was produced.
+
+    Returns one of three values:
+
+    * ``"llm"`` -- every criterion was scored by the LLM;
+    * ``"local"`` -- every criterion came from local rules, including the
+      deterministic format engine and LLM items that fell back locally;
+    * ``"mixed"`` -- both LLM and local contributions are present.
+
+    ``"mixed"`` is intentional and distinct from ``"local"``: it makes a
+    partially remote score visible in the report metadata.
+    """
 
     sources = {(item.evaluation or "local").strip().lower() for item in criteria}
     if sources == {"llm"}:
@@ -477,6 +531,9 @@ def build_content_context(
         }
         for item in technology_details
     ]
+    eligible_sections = [
+        section for section in document.sections if not section.is_mermaid_code
+    ]
     section_summary = [
         {
             "identifier": section.identifier,
@@ -487,14 +544,15 @@ def build_content_context(
                 section.content, limit=SECTION_EXCERPT_LIMIT
             ),
         }
-        for section in document.sections[:MAX_CONTEXT_SECTIONS]
-        if not section.is_mermaid_code
+        for section in eligible_sections[:MAX_CONTEXT_SECTIONS]
     ]
     return {
         "title": document.title,
         "source_type": document.source_type,
         "total_word_count": document.total_word_count,
         "section_count": len(document.sections),
+        "context_section_count": len(section_summary),
+        "context_truncated": len(eligible_sections) > MAX_CONTEXT_SECTIONS,
         "abstract": truncate_context_text(
             document.abstract, limit=ABSTRACT_EXCERPT_LIMIT
         ),
@@ -593,12 +651,31 @@ def build_score_prompt(
         "任何低于满分的评分项，deductions 必须给出具体扣分理由，不能留空。\n"
         "6. 只能依据 content_context 中的内容证据评分；"
         "不得推测或评价格式、标点和口语化表达。\n"
+        f"{_context_truncation_note(content_context)}"
         f"内容证据：{json.dumps(payload, ensure_ascii=False)}"
     )
 
 
+def _context_truncation_note(content_context: dict[str, Any]) -> str:
+    """Make bounded section evidence explicit in the prompt and the report."""
+
+    if not bool(content_context.get("context_truncated", False)):
+        return ""
+    sent = content_context.get("context_section_count", "")
+    total = content_context.get("section_count", "")
+    return (
+        f"注意：内容证据中的章节已截断，仅包含前 {sent} 个章节"
+        f"（全文共 {total} 个章节），未提供的章节不得作为评分依据。\n"
+    )
+
+
 def parse_llm_json_response(response: Any) -> dict[str, Any]:
-    """Parse JSON from an LLM response."""
+    """Parse JSON from an LLM response.
+
+    Prefer the whole response. Only when that fails, scan for balanced JSON
+    objects; braces inside quoted strings (and escaped quotes) must not end a
+    candidate early, and non-JSON prose before/after the object is ignored.
+    """
 
     text = extract_response_text(response).strip()
     if not text:
@@ -606,11 +683,49 @@ def parse_llm_json_response(response: Any) -> dict[str, Any]:
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start < 0 or end <= start:
-            raise
-        return json.loads(text[start : end + 1])
+        for candidate in _balanced_json_objects(text):
+            try:
+                return json.loads(candidate)
+            except json.JSONDecodeError:
+                continue
+        raise
+
+
+def _balanced_json_objects(text: str) -> list[str]:
+    """Yield brace-balanced object candidates from free-form LLM text."""
+
+    candidates: list[str] = []
+    start = text.find("{")
+    while start >= 0:
+        depth = 0
+        in_string = False
+        escaped = False
+        candidate_end: int | None = None
+        for index in range(start, len(text)):
+            char = text[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    candidates.append(text[start : index + 1])
+                    candidate_end = index
+                    break
+        # Skip a complete candidate entirely; only retry after an unbalanced
+        # opening brace, where a nested object may still be the real payload.
+        next_start = start + 1 if candidate_end is None else candidate_end + 1
+        start = text.find("{", next_start)
+    return candidates
 
 
 def normalize_llm_score_criteria(
@@ -618,31 +733,57 @@ def normalize_llm_score_criteria(
 ) -> list[ScoreCriterion]:
     """Normalize LLM score payload into score criteria."""
 
-    rubric_by_name = {item.name: item for item in rubric_items}
+    for item in rubric_items:
+        if item.max_score < 0:
+            msg = (
+                f"rubric item has negative max_score: name={item.name!r} "
+                f"max_score={item.max_score}"
+            )
+            raise ValueError(msg)
+
+    # Bind strictly by the stable key or the exact configured name. An
+    # arbitrary label (even for a one-item request) is never a valid answer.
+    rubric_by_identity: dict[str, RubricItem] = {}
+    for item in rubric_items:
+        for identity in (item.key, item.name):
+            label = identity.strip()
+            if not label:
+                continue
+            existing = rubric_by_identity.get(label)
+            if existing is not None and existing is not item:
+                msg = f"ambiguous rubric identity: {label!r}"
+                raise ValueError(msg)
+            rubric_by_identity[label] = item
+
     criteria_payload = payload.get("criteria", [])
     if not isinstance(criteria_payload, list):
         raise TypeError("llm score payload criteria must be a list")
-    # A one-item request carries no ambiguity: when the model answers under some
-    # other criterion's name, bind the entry to the only item requested rather
-    # than discarding an otherwise usable score.  Seen with small local models.
-    allow_single_bind = len(rubric_items) == 1 and len(criteria_payload) == 1
 
     criteria: list[ScoreCriterion] = []
+    bound_ids: set[int] = set()
     for entry in criteria_payload:
         if not isinstance(entry, dict):
             raise TypeError("llm score payload criteria entry must be an object")
-        name = str(entry.get("name") or entry.get("key") or "").strip()
-        rubric_item = rubric_by_name.get(name)
+        key = str(entry.get("key") or "").strip()
+        name = str(entry.get("name") or "").strip()
+        if not key and not name:
+            raise ValueError("llm score criterion has neither key nor name")
+        key_item = rubric_by_identity.get(key) if key else None
+        name_item = rubric_by_identity.get(name) if name else None
+        if key and key_item is None:
+            raise ValueError(f"unknown rubric criterion key: {key}")
+        if name and name_item is None:
+            raise ValueError(f"unknown rubric criterion name: {name}")
+        if key_item is not None and name_item is not None and key_item is not name_item:
+            msg = f"conflicting rubric identity: key={key!r} name={name!r}"
+            raise ValueError(msg)
+        rubric_item = key_item if key_item is not None else name_item
         if rubric_item is None:
-            if not allow_single_bind:
-                raise ValueError(f"unknown rubric criterion: {name}")
-            rubric_item = rubric_items[0]
-            logger.warning(
-                "llm labelled the response %r but only %r was requested; "
-                "binding the entry to the requested item",
-                name,
-                rubric_item.name,
-            )
+            raise ValueError("llm score criterion could not be bound to the rubric")
+        if id(rubric_item) in bound_ids:
+            msg = f"duplicate rubric criterion: {rubric_item.key or rubric_item.name}"
+            raise ValueError(msg)
+        bound_ids.add(id(rubric_item))
         raw_score = parse_score_value(entry.get("score", 0))
         clamped_score = round(min(max(raw_score, 0.0), rubric_item.max_score), 2)
         evidence = parse_string_list(entry.get("evidence", []))
@@ -687,8 +828,12 @@ def normalize_llm_score_criteria(
                 suggestions=suggestions,
             )
         )
-    if len(criteria) != len(rubric_items):
-        raise ValueError("llm score payload criteria count does not match rubric items")
+    if len(bound_ids) != len(rubric_items):
+        missing = [
+            item.key or item.name for item in rubric_items if id(item) not in bound_ids
+        ]
+        msg = f"llm score payload does not cover rubric items: {', '.join(missing)}"
+        raise ValueError(msg)
     return criteria
 
 

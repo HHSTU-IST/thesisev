@@ -44,13 +44,34 @@ from thesisev.terms import (
 #: chinese/english/repeated punctuation rules) are grouped into a single
 #: ``config/lexicons.json`` file; the module-level names below are unchanged so
 #: the rest of the analyzers keep referencing them exactly as before.
-LEXICONS = load_json_resource("lexicons.json")
-STOPWORDS = set(LEXICONS["stopwords"])
-COLLOQUIAL = LEXICONS["colloquial"]
-PUNCTUATION_CHINESE = LEXICONS["punctuation"]["chinese"]
-PUNCTUATION_ENGLISH = LEXICONS["punctuation"]["english"]
-PUNCTUATION_REPEATED = LEXICONS["punctuation"]["repeated"]
-REPEATED_PUNCTUATION_PATTERN = re.compile(PUNCTUATION_REPEATED["pattern"])
+#: :func:`refresh_lexicons` rebinds them after ``clear_resource_caches()``.
+LEXICONS: dict[str, Any]
+STOPWORDS: set[str]
+COLLOQUIAL: dict[str, dict[str, Any]]
+PUNCTUATION_CHINESE: dict[str, dict[str, Any]]
+PUNCTUATION_ENGLISH: dict[str, dict[str, Any]]
+PUNCTUATION_REPEATED: dict[str, Any]
+REPEATED_PUNCTUATION_PATTERN: re.Pattern[str]
+
+
+def refresh_lexicons() -> None:
+    """Reload the bundled lexicons and rebind every derived module global."""
+
+    global LEXICONS, STOPWORDS, COLLOQUIAL, PUNCTUATION_CHINESE
+    global PUNCTUATION_ENGLISH, PUNCTUATION_REPEATED, REPEATED_PUNCTUATION_PATTERN
+
+    lexicons = load_json_resource("lexicons.json")
+    LEXICONS = lexicons
+    STOPWORDS = set(lexicons["stopwords"])
+    COLLOQUIAL = lexicons["colloquial"]
+    PUNCTUATION_CHINESE = lexicons["punctuation"]["chinese"]
+    PUNCTUATION_ENGLISH = lexicons["punctuation"]["english"]
+    PUNCTUATION_REPEATED = lexicons["punctuation"]["repeated"]
+    REPEATED_PUNCTUATION_PATTERN = re.compile(PUNCTUATION_REPEATED["pattern"])
+
+
+refresh_lexicons()
+
 # Narrative particles trimmed from both ends of a fragment. They are matched
 # character by character, so a regex character class states the intent that a
 # multi-character `str.strip` argument would obscure.
